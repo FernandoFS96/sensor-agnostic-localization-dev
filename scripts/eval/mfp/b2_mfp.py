@@ -20,6 +20,8 @@ ap.add_argument("--n", type=int, default=10000); ap.add_argument("--tag", defaul
 ap.add_argument("--data-dir", default=os.path.join(REPO, "data/pathD/hermite_distinct/processed/geometry_split"))
 ap.add_argument("--work", default=WORK)
 ap.add_argument("--focal", default="b2_focal.npz")
+ap.add_argument("--save-per-transit", default=None,
+                help="opt-in (24 Nov 2026): npz with gid, transit index, MAE all points / points 11-50 per transit")
 A = ap.parse_args()
 dev = t.device("cuda")
 HG = np.arange(0.0, 1300.0, 0.05)
@@ -61,7 +63,7 @@ if A.env == "focal":
     gids = [g for g in gids if g in idx]
 g1 = t.arange(-1100, 1100.01, 2.0, device=dev); loc = t.arange(-3, 3.01, 0.25, device=dev)
 LX, LY = t.meshgrid(loc, loc, indexing="ij"); LOC = t.stack([LX.ravel(), LY.ravel()], -1)
-per, allp, t0 = [], [], time.time()
+per, allp, t0 = [], [], time.time(); PTK = []
 for gi, g in enumerate(gids):
     tab = tab_of(g)
     sp = by[g][0][3][0].to(dev); c = sp[:, :2].mean(0)
@@ -76,7 +78,7 @@ for gi, g in enumerate(gids):
         Pc = p0[:, None, :] + LOC[None]
         m = misfit(z[:, None, :], replica(tab, (Pc[:, :, None, :] - sp[None, None, :, :2]).norm(dim=-1)))
         e = (Pc[t.arange(len(z)), m.argmin(1)] - y[0, :, :2].to(dev)).norm(dim=1).cpu().numpy()
-        per.append((g, e.mean(), e[10:].mean())); allp.append(e)
+        per.append((g, e.mean(), e[10:].mean())); allp.append(e); PTK.append(k)
     if gi % 100 == 0: print(f"  {gi+1}/{len(gids)} deployments, {time.time()-t0:.0f} s", flush=True)
 allp = np.concatenate(allp); reg = defaultdict(list); reg40 = defaultdict(list)
 for g, e, e40 in per:
@@ -85,3 +87,8 @@ print(f"[{A.tag}] MFP on {len(gids)} B2 deployments, {len(per)} transits: MAE al
       f"points 11-50 {np.mean([p[2] for p in per]):.2f} m, median point {np.median(allp):.2f} m, "
       f"within 5 m {np.mean(allp < 5):.3f}; by region {dict((k, round(float(np.mean(v)), 2)) for k, v in reg.items())}", flush=True)
 print("  by region, points 11-50:", {k: round(float(np.mean(v)), 2) for k, v in reg40.items()}, flush=True)
+if A.save_per_transit:
+    np.savez_compressed(A.save_per_transit, gid=np.array([p[0] for p in per]), k=np.array(PTK),
+                        mae=np.array([p[1] for p in per]), late40=np.array([p[2] for p in per]))
+    print("saved", A.save_per_transit, flush=True)
+

@@ -28,9 +28,9 @@ DD = "data/pathD/hermite_distinct/processed/geometry_split"
 PRIOR = {"h0": (30.0, 120.0), "hr0": (1.0, 5.0), "c": (1470.0, 1540.0), "c2f": (0.70, 0.95), "k": (1.4, 2.0)}
 
 
-def env_table(keys, shuffle):
+def env_table(keys, shuffle, raw_root="data/pathD/hermite_distinct"):
     env = {}
-    for f in glob.glob(os.path.join(REPO, "data/pathD/hermite_distinct/_manifest_*.pkl")):
+    for f in glob.glob(os.path.join(REPO, raw_root, "_manifest_*.pkl")):
         env.update(pickle.load(open(f, "rb"))["environments"])
     n = max(env) + 1
     T = np.zeros((n, len(keys)), np.float32)
@@ -50,9 +50,12 @@ def main():
     ap.add_argument("--env-keys", default="h0,hr0,c,c2f,k")
     ap.add_argument("--env-shuffle", action="store_true")
     ap.add_argument("--tag", default="nll_drop_env")
+    ap.add_argument("--data-dir", default=DD, help="geometry split (default B2)")
+    ap.add_argument("--raw-root", default="data/pathD/hermite_distinct", help="manifests with the environments")
+    ap.add_argument("--out-dir", default="output/eval_paper/baselines/b2")
     a = ap.parse_args()
     keys = a.env_keys.split(",")
-    T = env_table(keys, a.env_shuffle)
+    T = env_table(keys, a.env_shuffle, a.raw_root)
     orig = R.load_pool
 
     def load_pool(cache, pool, feat, dev, stats=None, fdev=None):
@@ -64,8 +67,8 @@ def main():
         return D
     R.load_pool = load_pool
     args = SimpleNamespace(
-        stage="train", data_dir=os.path.join(REPO, DD), cache=a.cache, feat="tone",
-        out_dir=os.path.join(REPO, "output/eval_paper/baselines/b2"), steps=a.steps, batch=2048, lr=3e-4,
+        stage="train", data_dir=os.path.join(REPO, a.data_dir), cache=a.cache, feat="tone",
+        out_dir=os.path.join(REPO, a.out_dir), steps=a.steps, batch=2048, lr=3e-4,
         d=256, layers=6, seed=a.seed, log_every=5000, encoder="set", tokenizer="mlp", no_ffn=False,
         summary="readout", pos_code="raw", frame="centroid", aug="rot", trans_m=150.0, tag=a.tag,
         loss="nll", var_floor=0.01, sensor_drop=0.3, min_keep=3, pos_err=0.0, ckpt=None)

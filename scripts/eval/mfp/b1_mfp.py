@@ -6,6 +6,10 @@ d_i(p) = |p - s_i| (3-D, source at z = 0). Robust (Cauchy) misfit on log amplitu
 and wrapped phase, summed over sensors; exhaustive 2 m grid over the array centroid
 +- 1100 m, then a 0.25 m refinement. No context, no trajectory: acoustics + array only.
 Scored on eval_suite's transits and targets (points 11-50).
+Opt-in (24 Nov 2026): --only-theta 0.1 scores only the transits of that channel option (B1 is restricted to
+theta 0.1 since 19 Nov); --all-points scores all 50 points (the calibration protocol's targets).
+Opt-in (27 Nov 2026): --save-per-transit <npz> writes gid, theta, mae per scored transit (scores unchanged), for the
+deployment-level paired test against the learned finals (scratch/context_diag/mfp_full_paired.py --bench b1).
 
     python scripts/eval/mfp/b1_mfp.py --n 2000 --table b1_table_exact.npz --tag "exact, level+phase"
     python scripts/eval/mfp/b1_mfp.py --n 2000 --table b1_table_c15h25.npz --pos-err 2 --tag "compound mismatch"
@@ -26,6 +30,10 @@ ap.add_argument("--theta", default="known", help="known | 0.1 | 0.2: which repli
 ap.add_argument("--proc", default="cplx", help="cplx (level+phase) | level | level_demean")
 ap.add_argument("--pos-err", type=float, default=0.0, help="sd [m] of hydrophone position error in the replicas")
 ap.add_argument("--tag", default="")
+ap.add_argument("--only-theta", type=float, default=None, help="score only the transits of this theta (e.g. 0.1)")
+ap.add_argument("--all-points", action="store_true", help="score all 50 points instead of points 11-50")
+ap.add_argument("--save-per-transit", default=None,
+                help="npz path: per scored transit gid, theta, mae (for the deployment-level paired test)")
 A = ap.parse_args(); N_DEPLOY = A.n
 dev = t.device("cuda")
 T = np.load(os.path.join(A.work, A.table))
@@ -65,9 +73,10 @@ for pool in ("val", "test"):
     for smp in pickle.load(open(os.path.join(A.data_dir, f"{pool}_data.pkl"), "rb")):
         theta_of[(int(smp["geometry_id"]), np.asarray(smp["X"], np.float32)[0, :5].tobytes())] = round(float(smp["theta"]), 1)
 
+FIRST = 0 if A.all_points else 10                     # first scored point
 g1 = t.arange(-1100, 1100.01, 2.0, device=dev)
 loc = t.arange(-3, 3.01, 0.25, device=dev)
-errs, per_trans, blocks = [], [], defaultdict(list)
+errs, per_trans, blocks, th_scored = [], [], defaultdict(list), []
 t0 = time.time()
 for gi, g in enumerate(gids):
     sp = by[g][0][3][0].to(dev)                       # (10, 3)
@@ -80,19 +89,21 @@ for gi, g in enumerate(gids):
     dG = t.sqrt(((G[:, None, :] - sp[None, :, :2]) ** 2).sum(-1) + sp[None, :, 2] ** 2)
     for X, y, _, _ in by[g]:
         th_true = theta_of[(g, X[0, 0, :5].numpy().tobytes())]
+        if A.only_theta is not None and abs(th_true - A.only_theta) > 1e-6:
+            continue
         th = th_true if A.theta == 'known' else float(A.theta)
         R = replica(th, dG)[None]                     # (1, C, S)
-        z = tone(X[0, 10:].to(dev))                   # (40, S)
+        z = tone(X[0, FIRST:].to(dev))                # (NPT, S)
         best = t.cat([misfit(zb[:, None, :], R, th).argmin(1) for zb in z.split(8)])
         p0 = G[best]                                  # (40, 2) coarse
         LX, LY = t.meshgrid(loc, loc, indexing="ij")
         Pc = p0[:, None, :] + t.stack([LX.ravel(), LY.ravel()], -1)[None]       # (40, L, 2)
         dl = t.sqrt(((Pc[:, :, None, :] - sp[None, None, :, :2]) ** 2).sum(-1) + sp[None, None, :, 2] ** 2)
         m = misfit(z[:, None, :], replica(th, dl), th)
-        p = Pc[t.arange(40), m.argmin(1)]
-        e = (p - y[0, 10:, :2].to(dev)).norm(dim=1).cpu().numpy()
-        errs.append(e); per_trans.append((g, e.mean()))
-        for k in range(4): blocks[k].append(e[10 * k:10 * k + 10].mean())
+        p = Pc[t.arange(len(z)), m.argmin(1)]
+        e = (p - y[0, FIRST:, :2].to(dev)).norm(dim=1).cpu().numpy()
+        errs.append(e); per_trans.append((g, e.mean())); th_scored.append(th_true)
+        for k in range(len(e) // 10): blocks[k].append(e[10 * k:10 * k + 10].mean())
     if gi % 25 == 0: print(f"  {gi+1}/{len(gids)} deployments, {time.time()-t0:.0f} s", flush=True)
 E_all = np.concatenate(errs)
 reg = defaultdict(list)
@@ -101,4 +112,8 @@ print(f"[{A.tag}] MFP on {len(gids)} B1 deployments, {len(per_trans)} transits: 
       f"median point error {np.median(E_all):.2f} m, 90th pct {np.percentile(E_all, 90):.1f} m, "
       f"share of points within 5 m {np.mean(E_all < 5):.3f}")
 print("  by region:", {k: round(float(np.mean(v)), 2) for k, v in reg.items()})
-print("  by block of ten targets:", [round(float(np.mean(blocks[k])), 2) for k in range(4)])
+print("  by block of ten targets:", [round(float(np.mean(blocks[k])), 2) for k in sorted(blocks)])
+if A.save_per_transit:
+    np.savez_compressed(A.save_per_transit, gid=np.array([g for g, _ in per_trans]), theta=np.array(th_scored),
+                        mae=np.array([e for _, e in per_trans]))
+    print("saved", A.save_per_transit, flush=True)
