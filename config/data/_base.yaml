@@ -11,7 +11,8 @@ context:
   min: 2               # context size range in training (drawn per batch or per sample)
   max: 40
   eval: 10             # fixed context size for validation and evaluation
-  sample_mode: first   # first: opening of the transit | random: random subset
+  sample_mode: first   # first: opening of the transit | random: random subset |
+                       # window (calibration only): consecutive points from a random start
   exclude_from_target: true   # true: targets are the points not in the context
   # Draw the context size per sample instead of per batch (padded and masked).
   # Training only; split models (cnp / anp / pfn) only.
@@ -44,6 +45,24 @@ sensor_drop:
 # U(0, sensor_pos_err_m) meters and perturbs the horizontal sensor positions the
 # model receives (the labels stay exact). Spatial models only; 0 disables it.
 sensor_pos_err_m: 0.0
+
+# Calibration-label noise (training only): each sample draws an sd from
+# U(0, calib_label_noise_m) meters and adds N(0, sd^2) per axis to the horizontal
+# positions of its context points (GPS-like error on the calibration pass); the
+# targets stay exact. 0 disables it.
+calib_label_noise_m: 0.0
+
+# Environment labels for the geometry stage's environment head (needs
+# model.spatial.geo_env_weight > 0; B3-env): glob of the simulator manifests
+# (_manifest_*.pkl, entry environments[geometry_id] with c, h0, hr0), relative to
+# the repository root. Training labels only, as the true sensor positions; null: off.
+env_manifests: null
+# Input of the true-environment bound (model.spatial.env_input, 24 Nov 2026): glob of
+# the simulator manifests with each deployment's environment; null: off.
+env_input_manifests: null
+# Keep only these channel options theta in training and validation (e.g. [0.1] for
+# B1; 24 Nov 2026); null keeps every theta.
+thetas: null
 
 # Chunk size of the online model (model=online_ranp).
 chunk_size: 8

@@ -28,6 +28,9 @@ training:
   # Linear learning-rate warm-up over this many epochs before the cosine decay
   # (0 disables it: plain cosine from lr).
   warmup_epochs: 0
+  # Warm start: checkpoint whose matching tensors initialize the model (null: none).
+  # See init_from_checkpoint in scripts/train/train_np_geometry.py.
+  init_from: null
   # KL weight for the latent models. The KL is normalized to per-point units,
   # so beta=1 is the standard ELBO.
   beta: 1.0

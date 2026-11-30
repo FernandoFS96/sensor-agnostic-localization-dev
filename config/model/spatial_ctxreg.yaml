@@ -26,3 +26,33 @@ spatial:
   # Lighter variants (attn mode: 12.95 M parameters with the defaults):
   ctx_share: false     # true: one sensor encoder for context and target points (8.2 M)
   ctx_attn_layers: null  # target-encoder layers (from 1) preceded by a context attention; null = all
+  set_ffn_mult: 4       # feed-forward width of the sensor-set layers, in units of set_d_model
+  # Unknown sensor positions (B3): estimate them from the context (needs model.frame=absolute;
+  # the true positions enter only an auxiliary loss). Geometry stage size: 0.63 M.
+  ctx_geometry: false
+  geo_d_model: 128
+  geo_layers: 2        # transformer over the context points, per sensor
+  geo_sensor_layers: 1 # transformer across the sensors
+  geo_heads: 4
+  geo_weight: 1.0      # weight of the auxiliary position NLL
+  # Environment head (B3-env, opt-in 22 Nov 2026): an extra Gaussian output of the geometry
+  # stage, the deployment's range scale s = 1500 / c and vertical offset dz, trained on the
+  # simulator's values (data.env_manifests). Nothing else in the model uses it. 0: off (no head).
+  geo_env_weight: 0.0
+  geo_env_mean: [0.9967, 72.0]   # standardization of (s, dz): the B2 environment prior
+  geo_env_std: [0.0134, 26.0]
+  # Geometry estimator (opt-in 24 Nov 2026): stage = GeometryStage above; pilot = the
+  # synthetic-trained estimator of scratch/context_diag/pilot_geom.py --refine (chirp delay
+  # features only), its sizes below and its weights from geo_pilot_init (a pilot checkpoint,
+  # loaded by the trainer after training.init_from). See src/models/ctxreg.py.
+  geo_type: stage
+  geo_pilot_d: 192
+  geo_pilot_layers: 4
+  geo_pilot_xlayers: 2
+  geo_pilot_refine: 1
+  geo_pilot_mix: 1      # candidates per sensor (26 Nov 2026 opt-in; > 1: a pilot_geom.py --mix checkpoint)
+  geo_pilot_init: null
+  geo_detach: false     # true: the localizer reads the estimates detached (geometry trained by its own loss only)
+  # True-environment bound (opt-in 24 Nov 2026): with ctx_gate=false, the listed true environment
+  # parameters (of h0, hr0, c, c2f, k) are appended to every sensor token (data.env_input_manifests).
+  env_input: null

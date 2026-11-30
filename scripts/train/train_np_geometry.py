@@ -36,7 +36,9 @@ config.yaml.
 
 import os
 import sys
+import glob
 import json
+import multiprocessing
 import pickle
 import time
 from collections import defaultdict
@@ -129,6 +131,33 @@ class TrajectoryDataset(Dataset):
         return X, y, int(s.get("geometry_id", -1)), float(s.get("theta", -1.0)), sensor_pos
 
 
+def load_env_table(pattern, datasets):
+    """Environment labels (data.env_manifests, for spatial.geo_env_weight > 0): a
+    (max geometry id + 1, 2) float32 table of each deployment's (s = 1500 / c,
+    dz = h0 - hr0) from the simulator manifests (entry environments[geometry_id]),
+    NaN where there is none. Every geometry id of `datasets` must have one.
+    Returns (table, number of manifest files)."""
+    if not os.path.isabs(pattern):
+        pattern = os.path.join(_PROJECT_ROOT, pattern)
+    files = sorted(glob.glob(pattern))
+    if not files:
+        raise SystemExit(f"data.env_manifests matches no file: {pattern}")
+    envs = {}
+    for f in files:
+        with open(f, "rb") as fh:
+            envs.update({int(k): v for k, v in pickle.load(fh)["environments"].items()})
+    gids = sorted({int(s.get("geometry_id", -1)) for ds in datasets for s in ds.samples})
+    missing = [g for g in gids if g not in envs]
+    if missing:
+        raise SystemExit(f"data.env_manifests: {len(missing)} geometry ids without an environment "
+                         f"(first {missing[:5]})")
+    tab = t.full((max(list(envs) + gids) + 1, 2), float("nan"))
+    for g, e in envs.items():
+        tab[g, 0] = 1500.0 / float(e["c"])
+        tab[g, 1] = float(e["h0"]) - float(e["hr0"])
+    return tab, len(files)
+
+
 def _worker_rng(base_seed):
     """NumPy generator seeded per DataLoader worker, so that workers draw
     different context sizes while staying reproducible for a given seed."""
@@ -169,16 +198,32 @@ def perturb_sensor_pos(rng, sensor_pos, max_m):
     return sp
 
 
+def perturb_context_labels(rng, out, max_m):
+    """Train-only GPS-like error on the calibration labels: each sample draws an sd from
+    U(0, max_m) and adds N(0, sd^2) per axis to the horizontal positions of its context
+    points (padding untouched). The targets keep their true positions."""
+    cy = out["context_y"].clone()
+    B, K = cy.shape[:2]
+    sd = rng.uniform(0.0, max_m, size=(B, 1, 1))
+    nz = t.as_tensor(rng.standard_normal((B, K, 2)) * sd, dtype=cy.dtype)
+    if out.get("context_mask") is not None:
+        nz = nz * out["context_mask"][..., None].to(cy.dtype)
+    cy[..., :2] = cy[..., :2] + nz
+    out["context_y"] = cy
+    return out
+
+
 def make_collate(ctx_min, ctx_max, fixed_ctx=None, seed=None, ctx_sample_mode="random",
                  exclude_ctx_from_target=True, per_sample=False, aug_m=0.0,
                  calibration=False, dataset=None, indexed=False, rot_aug=False,
-                 sensor_drop=None, pos_err=0.0):
+                 sensor_drop=None, pos_err=0.0, label_noise=0.0):
     """Collate function producing both calling conventions:
        - context_x / context_y / target_x / target_y (split models)
        - x_seq with context_indices / target_indices (indexed models)
 
        ctx_sample_mode: 'first' takes the first n_ctx points, 'random' a random
-           subset.
+           subset, 'window' (calibration regime only) n_ctx consecutive points
+           starting at a random point of the donor transit.
        exclude_ctx_from_target: if True (default) the targets are the points not
            in the context, otherwise all points.
        per_sample: each sample gets its own context size; the context is padded
@@ -193,8 +238,17 @@ def make_collate(ctx_min, ctx_max, fixed_ctx=None, seed=None, ctx_sample_mode="r
            centroid (training only).
        sensor_drop: None or (mode, p, min_keep) for sample_sensor_mask (training
            only); the mask is shared by a sample's context and targets.
-       pos_err: maximum sd in meters for perturb_sensor_pos (training only)."""
-    _rng = {"g": None}   # created lazily, once per DataLoader worker
+       pos_err: maximum sd in meters for perturb_sensor_pos (training only).
+       label_noise: maximum sd in meters for perturb_context_labels (training only)."""
+    _rng = {"g": None, "round": 0}   # created lazily, once per DataLoader worker
+    # Shared with the (forked, persistent) workers: reset_rng() increments it and each
+    # worker restarts its generator from `seed` at its next call (24 Nov 2026).
+    _round = multiprocessing.RawValue("i", 0)
+    if ctx_sample_mode not in ("first", "random", "window"):
+        raise ValueError(f"data.context.sample_mode must be first|random|window, got {ctx_sample_mode!r}")
+    if ctx_sample_mode == "window" and not calibration:
+        raise ValueError("data.context.sample_mode=window needs the calibration regime "
+                         "(data.context.calibration=true)")
 
     # Calibration regime: dataset indices grouped by (geometry_id, theta), so
     # the context can come from another trajectory of the same deployment.
@@ -215,8 +269,9 @@ def make_collate(ctx_min, ctx_max, fixed_ctx=None, seed=None, ctx_sample_mode="r
         _donors = {k: np.asarray(v) for k, v in _groups.items()}
 
     def collate(batch):
-        if _rng["g"] is None:                        # first call in this worker
+        if _rng["g"] is None or _rng["round"] != _round.value:   # first call, or after reset_rng()
             _rng["g"] = _worker_rng(seed)
+            _rng["round"] = _round.value
         rng = _rng["g"]                              # per-worker, decorrelated
         Xs = t.stack([b[0] for b in batch], dim=0)   # (B, ppt, feat)
         ys = t.stack([b[1] for b in batch], dim=0)   # (B, ppt, 3)
@@ -266,9 +321,14 @@ def make_collate(ctx_min, ctx_max, fixed_ctx=None, seed=None, ctx_sample_mode="r
                         "every trajectory in this (geometry, theta) group is identical "
                         f"to the target, so no calibration donor exists (geometry "
                         f"{int(gids[b])}, theta {float(ths[b]):g})")
-                k = int(ncs[b])
-                sel = (np.arange(k) if ctx_sample_mode == "first"
-                       else np.sort(rng.permutation(dX.shape[0])[:k]))
+                k = min(int(ncs[b]), dX.shape[0])
+                if ctx_sample_mode == "first":
+                    sel = np.arange(k)
+                elif ctx_sample_mode == "window":      # k consecutive points, random start
+                    a0 = int(rng.integers(0, dX.shape[0] - k + 1))
+                    sel = np.arange(a0, a0 + k)
+                else:
+                    sel = np.sort(rng.permutation(dX.shape[0])[:k])
                 cx[b, :k] = t.as_tensor(dX[sel])
                 cy[b, :k] = t.as_tensor(dy[sel])
                 cmask[b, :k] = True
@@ -385,17 +445,26 @@ def make_collate(ctx_min, ctx_max, fixed_ctx=None, seed=None, ctx_sample_mode="r
             "target_x": Xs[:, tgt_idx, :], "target_y": ys[:, tgt_idx, :],
             "gids": gids, "thetas": ths, "sensor_pos": sensor_pos,
         }
-    if not sensor_drop and not pos_err:
+    # reset_rng(): the next call (in every worker) starts the generator again from
+    # `seed`, so the validation contexts are the same every epoch (24 Nov 2026).
+    def _reset():
+        _round.value += 1
+    collate.reset_rng = _reset
+    if not sensor_drop and not pos_err and not label_noise:
         return collate
 
     def collate_drop(batch):
         out = collate(batch)
-        B, S = out["sensor_pos"].shape[:2]
+        if sensor_drop or pos_err:
+            B, S = out["sensor_pos"].shape[:2]
         if sensor_drop:
             out["sensor_mask"] = sample_sensor_mask(_rng["g"], B, S, *sensor_drop)
         if pos_err:
             out["sensor_pos"] = perturb_sensor_pos(_rng["g"], out["sensor_pos"], pos_err)
+        if label_noise:
+            out = perturb_context_labels(_rng["g"], out, label_noise)
         return out
+    collate_drop.reset_rng = collate.reset_rng
     return collate_drop
 
 
@@ -407,6 +476,9 @@ def make_online_collate(ctx_min, ctx_max, chunk_size, fixed_ctx=None, seed=None,
        ctx_sample_mode='random' -> fixes spread over the trajectory
        ctx_sample_mode='first'  -> fixes form an initial prefix"""
     _rng = {"g": None}   # created lazily, once per DataLoader worker
+    if ctx_sample_mode not in ("first", "random"):
+        raise ValueError(f"the online convention supports data.context.sample_mode=first|random, "
+                         f"got {ctx_sample_mode!r}")
 
     def collate(batch):
         if _rng["g"] is None:                        # first call in this worker
@@ -438,7 +510,11 @@ def make_online_collate(ctx_min, ctx_max, chunk_size, fixed_ctx=None, seed=None,
 # Forward dispatch (the family-dependent call)
 # --------------------------------------------------------------------------- #
 def model_forward(model, conv, batch, device, beta, with_target_y=True,
-                  predict_with_prior=False):
+                  predict_with_prior=False, env_table=None, env_in_table=None):
+    """env_in_table (ctxreg.env_input_table, split convention only): the batch's true
+    environment, the input of the true-environment bound (model.spatial.env_input).
+    env_table (load_env_table, split convention only): the batch's true (s, dz),
+    looked up by geometry id, go to the model as env (auxiliary loss only)."""
     if conv == "online":
         x_seq = batch["x_seq"].to(device)
         y_seq = batch["y_seq"].to(device)
@@ -464,6 +540,10 @@ def model_forward(model, conv, batch, device, beta, with_target_y=True,
         smask = batch.get("sensor_mask")      # sensor dropout (train only)
         if smask is not None:
             kw["sensor_mask"] = smask.to(device)
+        if env_table is not None:
+            kw["env"] = env_table[batch["gids"]].to(device)
+        if env_in_table is not None:
+            kw["env_in"] = env_in_table[batch["gids"]].to(device)
         return model(cx, cy, tx, ty, beta, predict_with_prior=predict_with_prior,
                      sensor_pos=sp, **kw)
     else:  # indexed (ranp / rcnp; sensor_pos used only by spatial_r* front ends)
@@ -480,12 +560,14 @@ def model_forward(model, conv, batch, device, beta, with_target_y=True,
 # Epoch loop
 # --------------------------------------------------------------------------- #
 def run_epoch(model, conv, loader, device, beta, optimizer=None, desc="",
-              y_mean=None, y_std=None):
+              y_mean=None, y_std=None, env_table=None, env_in_table=None):
     """y_mean / y_std: if not None, y is normalized before the forward pass and
-    denormalized before MAE computation so the metric stays in physical units."""
+    denormalized before MAE computation so the metric stays in physical units.
+    env_table: environment labels for the environment head (load_env_table); the
+    6th returned value is then its mean |c error| in m/s (else NaN)."""
     train = optimizer is not None
     model.train(train)
-    tot_loss = tot_nll = tot_kl = tot_mae = 0.0; n = 0
+    tot_loss = tot_nll = tot_kl = tot_mae = tot_env = tot_geo = 0.0; n = 0; n_geo = 0
     # Per-geometry error accumulators, so the caller can break the metric down by
     # region (train / interp / extrap) using the splits.json labels.
     err_sum = defaultdict(float); err_cnt = defaultdict(int)
@@ -509,7 +591,7 @@ def run_epoch(model, conv, loader, device, beta, optimizer=None, desc="",
             # Outside training, latent models predict from the prior latent.
             mean, var, loss, kl, nll = model_forward(
                 model, conv, batch, device, beta, with_target_y=True,
-                predict_with_prior=(not train))
+                predict_with_prior=(not train), env_table=env_table, env_in_table=env_in_table)
             if train:
                 optimizer.zero_grad()
                 loss.backward()
@@ -519,6 +601,11 @@ def run_epoch(model, conv, loader, device, beta, optimizer=None, desc="",
         tot_loss += loss.item() * b
         tot_nll += nll.item() * b
         tot_kl += (kl.item() if kl is not None else 0.0) * b  # 0 for deterministic models
+        if env_table is not None:
+            tot_env += float(model.last_env_err) * b
+        if getattr(model, "ctx_geometry", False) and getattr(model, "last_geo_err", None) is not None:
+            tot_geo += float(model.last_geo_err) * b; n_geo += b
+            model.last_geo_err = None
         with t.no_grad():
             mean_phys = mean * ys + ym if ym is not None else mean
             dist = t.sqrt(((mean_phys - ty_raw) ** 2).sum(-1) + 1e-12)  # (B, n_tgt)
@@ -538,8 +625,11 @@ def run_epoch(model, conv, loader, device, beta, optimizer=None, desc="",
         n += b
         bar.set_postfix(loss=f"{loss.item():.3f}", mae=f"{mae:.2f}")
     per_geo_mae = {g: err_sum[g] / err_cnt[g] for g in err_sum}
-    # kl is last, so tr[0..3] and va[0..3] keep their meaning.
-    return tot_loss / n, tot_nll / n, tot_mae / n, per_geo_mae, tot_kl / n
+    # kl is 5th, the environment error 6th and (geometry mode) the mean sensor-position
+    # error in m 7th, so tr[0..3] and va[0..3] keep their meaning.
+    return (tot_loss / n, tot_nll / n, tot_mae / n, per_geo_mae, tot_kl / n,
+            tot_env / n if env_table is not None else float("nan"),
+            tot_geo / n_geo if n_geo else float("nan"))
 
 
 # --------------------------------------------------------------------------- #
@@ -597,6 +687,54 @@ def flat_ckpt_config(cfg, device):
     }
 
 
+def init_from_checkpoint(model, path, tag="init"):
+    """Warm start (training.init_from): copy into `model` every tensor of the
+    checkpoint whose name and shape match. Names are compared without the
+    CentroidFrame prefix ('inner.'), so a centroid-frame model can initialize an
+    absolute-frame one (ctxreg geometry mode). One adaptation: a sensor-set input
+    map ('...inp.0.weight') with more input columns than the checkpoint's, as
+    ctxreg geometry mode has (positions plus log standard deviations), gets the
+    checkpoint's columns with zero columns inserted after the first tau + 2
+    (records and position), so at the start the new inputs are ignored. Tensors
+    absent from the checkpoint (e.g. the geometry stage) keep their
+    initialization. The checkpoint's input and label statistics replace the
+    computed ones (its weights were trained with them); a mismatch is reported."""
+    src = t.load(path, map_location="cpu")
+    src = src.get("model", src)
+    src = {(k[len("inner."):] if k.startswith("inner.") else k): v for k, v in src.items()}
+    own = model.state_dict()
+    tau = getattr(model, "tau", None)
+    new, copied, adapted, fresh = {}, [], [], []
+    for k, v in own.items():
+        s = src.get(k)
+        if s is None:
+            fresh.append(k)
+            continue
+        if s.shape == v.shape:
+            if k.endswith(("x_mean", "x_scale", "y_mean", "y_std")) and not t.allclose(
+                    s.float(), v.float().cpu(), rtol=1e-3, atol=1e-6):
+                print(f"[{tag}] init_from: {k} differs from the computed value "
+                      f"({s.flatten()[:3].tolist()} vs {v.flatten()[:3].tolist()}); using the checkpoint's")
+            new[k] = s
+            copied.append(k)
+        elif (k.endswith("inp.0.weight") and tau is not None and s.dim() == 2
+              and s.shape[0] == v.shape[0] and s.shape[1] < v.shape[1]):
+            c = tau + 2
+            z = t.zeros(s.shape[0], v.shape[1] - s.shape[1], dtype=s.dtype)
+            new[k] = t.cat([s[:, :c], z, s[:, c:]], 1)
+            adapted.append(k)
+        else:
+            raise ValueError(f"init_from: {k} has shape {tuple(s.shape)} in {path}, "
+                             f"{tuple(v.shape)} in the model")
+    unused = [k for k in src if k not in own]
+    own.update(new)
+    model.load_state_dict(own)
+    n = lambda ks: sum(own[k].numel() for k in ks)
+    print(f"[{tag}] init_from {path}: copied {len(copied)} tensors ({n(copied) / 1e6:.2f} M), "
+          f"adapted {adapted}, kept initialization for {len(fresh)} ({n(fresh) / 1e6:.2f} M; "
+          f"{sorted({k.split('.')[0] for k in fresh})}), unused from the checkpoint: {unused}")
+
+
 # --------------------------------------------------------------------------- #
 # Main (Hydra entry point)
 # --------------------------------------------------------------------------- #
@@ -637,6 +775,18 @@ def main(cfg: DictConfig):
     print(f"[{model_name}] cwd={os.getcwd()}  data_dir={data_dir}")
     train_ds = TrajectoryDataset(os.path.join(data_dir, "train_data.pkl"))
     val_ds = TrajectoryDataset(os.path.join(data_dir, "val_data.pkl"))
+
+    # Optionally keep only the listed channel options theta (data.thetas, e.g. [0.1]),
+    # in training and validation (24 Nov 2026; null keeps every theta).
+    _thetas = cfg.data.get("thetas", None)
+    if _thetas:
+        _want = {round(float(v), 6) for v in _thetas}
+        for _nm, _ds in (("train", train_ds), ("val", val_ds)):
+            _before = len(_ds.samples)
+            _ds.samples = [s for s in _ds.samples if round(float(s.get("theta", -1.0)), 6) in _want]
+            print(f"[{model_name}] data.thetas={sorted(_want)}: {_nm} {_before} -> {len(_ds.samples)} samples")
+            if not _ds.samples:
+                raise SystemExit(f"data.thetas={sorted(_want)} left no {_nm} samples")
 
     # Optionally cap the number of training geometries (validation and test are
     # unchanged). The first N geometry ids are kept, so smaller sets are nested.
@@ -765,6 +915,12 @@ def main(cfg: DictConfig):
                              "the sensor_pos the model is given).")
         print(f"[{model_name}] sensor-position error ON: sd ~ U(0, {pos_err:g}) m per sample, "
               f"N(0, sd^2) per sensor and axis, shared by context and targets (train only).")
+    label_noise = float(cfg.data.get("calib_label_noise_m", 0.0) or 0.0)
+    if label_noise > 0:
+        if online:
+            raise SystemExit("data.calib_label_noise_m is not supported for the online model.")
+        print(f"[{model_name}] calibration-label noise ON: sd ~ U(0, {label_noise:g}) m per sample, "
+              f"N(0, sd^2) per axis on the context positions; targets exact (train only).")
     if online:
         chunk_size = cfg.data.get("chunk_size", 8)
         train_collate = make_online_collate(
@@ -790,7 +946,8 @@ def main(cfg: DictConfig):
             ctx_sample_mode=ctx.sample_mode,
             exclude_ctx_from_target=excl_ctx, per_sample=per_sample,
             aug_m=aug_m, calibration=calibration, dataset=train_ds, indexed=indexed,
-            rot_aug=rot_aug, sensor_drop=sensor_drop, pos_err=pos_err)
+            rot_aug=rot_aug, sensor_drop=sensor_drop, pos_err=pos_err,
+            label_noise=label_noise)
         # Validation uses a fixed context size; in the calibration regime its
         # context also comes from another trajectory (of the validation pool).
         val_collate = make_collate(
@@ -801,7 +958,10 @@ def main(cfg: DictConfig):
             calibration=calibration, dataset=val_ds, indexed=indexed)
 
     # pin_memory speeds up host-to-device copies on CUDA; persistent_workers keeps
-    # the worker processes (and their RNG state) across epochs.
+    # the worker processes (and their RNG state) across epochs. Validation (24 Nov
+    # 2026): its generator is reset before every epoch (val_collate.reset_rng), so
+    # every epoch scores the same contexts (before, each epoch drew new donors and
+    # windows: about 1-2 m of noise on B3-env).
     nw = int(cfg.training.num_workers)
     pin = (device.type == "cuda")
     persist = nw > 0
@@ -854,6 +1014,37 @@ def main(cfg: DictConfig):
         model.set_y_stats(y_mean, y_std)          # None (unnormalized) keeps 0 / 1
         print(f"[{model_name}] array-centered frame ON: labels relative to the "
               f"sensor centroid inside the model")
+    elif getattr(model, "ctx_geometry", False):
+        model.set_y_stats(y_mean, y_std)
+        print(f"[{model_name}] geometry mode ON: sensor positions estimated from the context; "
+              f"the true positions enter only the auxiliary loss (weight {model.geo_weight:g})")
+    # Environment head (model.spatial.geo_env_weight > 0): its labels from data.env_manifests.
+    env_table = None
+    env_glob = cfg.data.get("env_manifests", None)
+    env_w = float(getattr(model, "geo_env_weight", 0.0) or 0.0)
+    if env_w > 0 or env_glob:
+        if not (env_w > 0 and env_glob and conv == "split"):
+            raise SystemExit("model.spatial.geo_env_weight > 0 (ctxreg geometry mode) and data.env_manifests "
+                             "go together: the environment head is trained on the manifests' (s, dz)")
+        env_table, nf = load_env_table(env_glob, [train_ds, val_ds])
+        print(f"[{model_name}] environment head ON: true (s = 1500 / c, dz) of every deployment from {nf} "
+              f"manifests enter only its auxiliary loss (weight {env_w:g}); the predictions do not use them")
+    # True-environment bound (model.spatial.env_input): its input from data.env_input_manifests.
+    env_in_table = None
+    _ekeys = list(getattr(model, "env_keys", []) or [])
+    _eglob = cfg.data.get("env_input_manifests", None)
+    if _ekeys or _eglob:
+        if not (_ekeys and _eglob and conv == "split"):
+            raise SystemExit("model.spatial.env_input (the true-environment bound) and data.env_input_manifests "
+                             "go together")
+        from src.models.ctxreg import env_input_table
+        _ep = str(_eglob) if os.path.isabs(str(_eglob)) else os.path.join(_PROJECT_ROOT, str(_eglob))
+        env_in_table, nf = env_input_table(_ep, _ekeys)
+        _g = sorted({int(s.get("geometry_id", -1)) for ds in (train_ds, val_ds) for s in ds.samples})
+        if _g[-1] >= len(env_in_table) or t.isnan(env_in_table[_g]).any():
+            raise SystemExit(f"data.env_input_manifests ({nf} files) lack the environment of some geometry ids")
+        print(f"[{model_name}] TRUE-ENVIRONMENT BOUND: the deployments' true {_ekeys} (from {nf} manifests) are "
+              f"appended to every sensor token; no context branch")
     # Optional variance floor in physical units^2 (model.var_floor_phys); the
     # default is 1e-3 in model units.
     var_floor_phys = cfg.model.get("var_floor_phys", None)
@@ -868,6 +1059,29 @@ def main(cfg: DictConfig):
         xm, xs_ = compute_x_stats(train_ds)
         _se.set_acoustic_stats(xm, xs_)
         print(f"[{model_name}] acoustic standardize: mean={xm:.4g} std={xs_:.4g}")
+    # Optional warm start (training.init_from=<checkpoint>): copy every tensor
+    # whose name and shape match, see init_from_checkpoint.
+    if cfg.training.get("init_from", None):
+        init_from_checkpoint(model, str(cfg.training.init_from), model_name)
+    # Synthetic-trained geometry estimator (model.spatial.geo_type=pilot): its weights
+    # from a pilot_geom.py checkpoint, after the warm start (which has no geometry tensors).
+    _pilot = (cfg.model.get("spatial", None) or {}).get("geo_pilot_init", None)
+    if _pilot:
+        if not hasattr(model, "load_geometry_pilot"):
+            raise SystemExit("model.spatial.geo_pilot_init needs model.arch=ctxreg with geo_type=pilot")
+        _np = model.load_geometry_pilot(str(_pilot))
+        print(f"[{model_name}] geometry estimator (geo_type=pilot) loaded from {_pilot}: {_np / 1e6:.2f} M")
+    # The estimator converts the normalized labels to meters with the model's label
+    # statistics; after a warm start those are the checkpoint's, while the data are
+    # normalized with the computed ones, so they must agree (train on the warm-start
+    # source's cell).
+    if getattr(model, "geo_type", None) == "pilot" and y_std is not None and not (
+            t.allclose(model.y_std.detach().cpu()[:2].float(), y_std[:2].float(), rtol=1e-5)
+            and t.allclose(model.y_mean.detach().cpu()[:2].float(), y_mean[:2].float(), atol=1e-3)):
+        raise SystemExit(f"geo_type=pilot: the model's label statistics (y_mean {model.y_mean[:2].tolist()}, "
+                         f"y_std {model.y_std[:2].tolist()}) differ from the data's ({y_mean[:2].tolist()}, "
+                         f"{y_std[:2].tolist()}), so the estimator would read the positions at the wrong "
+                         f"scale; train on the cell the training.init_from checkpoint was trained on")
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[{model_name}] convention={conv}  params={n_params/1e6:.2f}M  device={device}")
 
@@ -952,12 +1166,22 @@ def main(cfg: DictConfig):
         t0 = time.time()
         beta = beta_at(ep)   # KL warmup (0 -> base_beta over kl_warmup epochs)
         tr = run_epoch(model, conv, train_loader, device, beta, opt,
-                       desc=f"ep{ep} train", y_mean=y_mean, y_std=y_std)
+                       desc=f"ep{ep} train", y_mean=y_mean, y_std=y_std, env_table=env_table,
+                       env_in_table=env_in_table)
+        if hasattr(val_collate, "reset_rng"):        # the same validation draws every epoch
+            val_collate.reset_rng()
         va = run_epoch(model, conv, val_loader, device, beta, None,
-                       desc=f"ep{ep} val", y_mean=y_mean, y_std=y_std)
+                       desc=f"ep{ep} val", y_mean=y_mean, y_std=y_std, env_table=env_table,
+                       env_in_table=env_in_table)
         sched.step()
         dt = time.time() - t0
         lr_now = opt.param_groups[0]["lr"]
+        if env_table is not None:
+            print(f"[{model_name}] ep{ep} environment head: mean |c error| train {tr[5]:.2f} / "
+                  f"val {va[5]:.2f} m/s; val mae {va[2]:.3f}", flush=True)
+        if getattr(model, "ctx_geometry", False):
+            print(f"[{model_name}] ep{ep} geometry: mean sensor-position error train {tr[6]:.2f} / "
+                  f"val {va[6]:.2f} m; val mae {va[2]:.3f}", flush=True)
         with open(log_path, "a") as f:
             f.write(f"{ep},{tr[0]:.6f},{tr[1]:.6f},{tr[4]:.6e},{tr[2]:.6f},"
                     f"{va[0]:.6f},{va[1]:.6f},{va[4]:.6e},{va[2]:.6f},{lr_now:.2e},{dt:.1f}\n")

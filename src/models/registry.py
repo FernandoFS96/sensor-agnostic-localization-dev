@@ -41,6 +41,9 @@ def build_model(name, num_hidden, input_dim, output_dim, *,
     if frame == "centroid":
         if not (spatial_cfg and spatial_cfg.get("enabled", False)) or conv == "online":
             raise ValueError("frame=centroid needs a spatial model (it reads sensor_pos)")
+        if getattr(model, "ctx_geometry", False):
+            raise ValueError("spatial.ctx_geometry=true builds its frame from the context; "
+                             "use model.frame=absolute (frame=centroid reads the true positions)")
         model = CentroidFrame(model, output_dim)
     return model, conv
 
