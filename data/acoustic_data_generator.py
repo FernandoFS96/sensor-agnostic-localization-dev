@@ -404,6 +404,16 @@ class channel():
                 assert self.r_posicion is not None, "sensor positions (r_posicion) must be initialized"
                 for ptx in range(self.params['ppt']):
                     d0 = np.linalg.norm(self.r_posicion[:, ise] - self.traj[:, itx, ptx])
+                    # Opt-in sloping seabed (24 Nov 2026, notes 13.32): depth = h0 + slope * (x . u). Each
+                    # source-sensor pair sees a flat waveguide of the depth at its horizontal midpoint; the source
+                    # keeps its depth below the surface and the receiver its height above the bottom at the sensor.
+                    # Zero offsets (exact) without the option.
+                    dmid = dsen = 0.0
+                    if self.params['ci'].get('bottom_slope', 0.0):
+                        _u = np.array([np.cos(self.params['ci']['bottom_slope_dir']), np.sin(self.params['ci']['bottom_slope_dir'])])
+                        _sl = float(self.params['ci']['bottom_slope'])
+                        dsen = _sl * float(self.r_posicion[:2, ise] @ _u)
+                        dmid = _sl * float((0.5 * (self.r_posicion[:2, ise] + self.traj[:2, itx, ptx])) @ _u)
                     
                     # Obtain frequency parameters
                     f_vec = range_m(self.params['ci']['fmin'], self.params['ci']['fmax'], self.params['ci']['df'])
@@ -439,9 +449,9 @@ class channel():
                     del_ht = 0
                     del_hr = 0
                     del_d = 0
-                    h = self.params['ci']['h0']
-                    ht = self.params['ci']['ht0']
-                    hr = self.params['ci']['hr0']
+                    h = self.params['ci']['h0'] + dmid
+                    ht = self.params['ci']['ht0'] + dmid
+                    hr = self.params['ci']['hr0'] + dmid - dsen
                     d = d0
                     adopp0 = np.zeros(50)
 
@@ -454,7 +464,7 @@ class channel():
                                     - 2 * np.sqrt(1 - self.params['ci']['a_AR'] ** 2) * self.params['ci']['sig_h'] * \
                                     rndvec[0]
                         htemp = h
-                        h = self.params['ci']['h0'] + del_h
+                        h = self.params['ci']['h0'] + dmid + del_h
 
                         del_ht = self.params['ci']['a_AR'] * del_ht \
                                  + np.sqrt(1 - self.params['ci']['a_AR'] ** 2) * self.params['ci']['sig_ht'] * rndvec[1]
@@ -464,7 +474,7 @@ class channel():
                                      rndvec[1]
 
                         httemp = ht
-                        ht = self.params['ci']['ht0'] + del_ht
+                        ht = self.params['ci']['ht0'] + dmid + del_ht
 
                         del_hr = self.params['ci']['a_AR'] * del_hr \
                                  + np.sqrt(1 - self.params['ci']['a_AR'] ** 2) * self.params['ci']['sig_hr'] * rndvec[2]
@@ -474,7 +484,7 @@ class channel():
                                      rndvec[2]
 
                         hrtemp = hr
-                        hr = self.params['ci']['hr0'] + del_hr
+                        hr = self.params['ci']['hr0'] + dmid - dsen + del_hr
 
                         del_d = self.params['ci']['a_AR'] * del_d \
                                 + np.sqrt(1 - self.params['ci']['a_AR'] ** 2) * self.params['ci']['sig_d'] * rndvec[3]

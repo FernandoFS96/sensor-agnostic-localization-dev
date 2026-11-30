@@ -92,7 +92,37 @@ def sample_environment(seed: int, env_cfg) -> dict:
         "c2": c * c2_frac,
         "k": u("k", 1.7),
     }
+    # Opt-in model-mismatch factors (24 Nov 2026, notes 13.32), drawn after every other key so the
+    # environments of a run without them are unchanged (an absent key consumes no draw):
+    #   zs     source depth below the surface [m] (the source height ht0 is lowered by zs)
+    #   slope  plane seabed grade (depth change per metre), with a random direction per deployment
+    zs = u("zs", 0.0)
+    if zs:
+        env["ht0"] = env["ht0"] - zs
+        env["zs"] = zs
+    sl = u("slope", 0.0)
+    if sl:
+        env["slope"] = sl
+        env["slope_dir"] = float(rng.uniform(0.0, 2.0 * np.pi))
     return env
+
+
+def apply_drift(env: dict, drift: dict, seed: int) -> dict:
+    """Environment of the same deployment after a drift: sound speed + sc*drift['c'],
+    depth + sh*drift['h0'] with random signs sc, sh (own generator seeded by the
+    deployment's environment seed). The source height follows the surface; the
+    receiver height above the bottom and the bottom speed are unchanged."""
+    rng = np.random.default_rng([int(seed), 8642])
+    sc, sh = (1.0 if b else -1.0 for b in rng.random(2) < 0.5)
+    e = dict(env)
+    frac = e['ht0'] / e['h0']
+    e['c'] = e['c'] + sc * float(drift.get('c', 0.0))
+    e['h0'] = e['h0'] + sh * float(drift.get('h0', 0.0))
+    e['ht0'] = e['h0'] * frac
+    if e['c2'] >= 0.98 * e['c']:
+        raise ValueError(f"drift leaves the bottom speed {e['c2']:.1f} too close to c {e['c']:.1f}")
+    e['drift_c'] = sc * float(drift.get('c', 0.0)); e['drift_h0'] = sh * float(drift.get('h0', 0.0))
+    return e
 
 
 def apply_environment(params: dict, env) -> dict:
@@ -105,6 +135,8 @@ def apply_environment(params: dict, env) -> dict:
     for k in ENV_KEYS:
         if k in env:
             ci[k] = float(env[k])
+    if env.get('slope'):   # opt-in sloping seabed (notes 13.32), read by channel.obtain_h
+        ci['bottom_slope'] = float(env['slope']); ci['bottom_slope_dir'] = float(env['slope_dir'])
     return params
 
 
@@ -180,7 +212,8 @@ def random_sensor_positions(traj, n_sensors, hr0, layout_seed,
 def generate_one(option, position_set_idx, trajectories, layout_seed,
                  out_dir, snr, rep, nop, signal_n=1024, traj_config=None,
                  layout_params=None, signal_type='sinusoid',
-                 save_channel_h=True, env=None, fixed_positions=None):
+                 save_channel_h=True, env=None, fixed_positions=None,
+                 save_float32=False):
     """Simulate the channel and the filtered features for one channel option
     (theta) and one sensor layout (position set), and save them.
 
@@ -273,7 +306,10 @@ def generate_one(option, position_set_idx, trajectories, layout_seed,
             "filter() may have reintroduced random trajectory selection."
         )
     np.save(os.path.join(topology_dir, 'trajectory', 'trajectories.npy'), trjs)
-    np.save(os.path.join(topology_dir, 'filtered_data', 'filtered_data.npy'), data)
+    # save_float32 halves the size on disk (the features are computed in float32
+    # anyway); off by default, which keeps the float64 records of earlier sets.
+    np.save(os.path.join(topology_dir, 'filtered_data', 'filtered_data.npy'),
+            data.astype(np.float32) if save_float32 else data)
     # The raw channel response is not used for training; save_channel_h=False
     # skips it.
     if save_channel_h:
@@ -314,21 +350,26 @@ def override_base_params(df, n_traj, ppt, B=None, absolute_delay=False,
 # --------------------------------------------------------------------------- #
 # Shared trajectory generation (once per theta, reused across all sets)
 # --------------------------------------------------------------------------- #
-def make_trajectories(option, nop, physics_seed, traj_config=None):
+def make_trajectories(option, nop, physics_seed, traj_config=None, n_traj=None):
     """Trajectory ensemble for one theta, seeded with physics_seed (once per
     theta in shared mode, once per set and theta in distinct mode). The global
-    NumPy RNG is seeded because trajectory generation draws from it."""
+    NumPy RNG is seeded because trajectory generation draws from it.
+
+    Only the trajectories are drawn. Until 18 Nov 2026 a whole channel was
+    built here (obtain_h over every trajectory) and thrown away; the
+    trajectories are the first draws after the seed either way, so they are
+    bit-identical, at about half the cost per position set. n_traj overrides
+    the ensemble size (trajectory i does not depend on it: each trajectory
+    takes its draws in turn)."""
     np.random.seed(physics_seed)
     params = base.generate_params(options=option)
-    temp = base.channel(
-        load=False,
-        params=params,
-        number_of_processes=nop,
-        name=str(option),
-        topology='random',  # topology irrelevant for the trajectories themselves
-        traj_config=traj_config,
-    )
-    return temp.traj
+    if n_traj is not None:
+        params['n_traj'] = int(n_traj)
+    temp = base.channel.__new__(base.channel)       # no __init__: no channel
+    temp.params = params
+    temp.traj_config = traj_config if traj_config is not None else base.load_traj_config()
+    temp.precomputed_trajectories = None
+    return temp.generate_trajectories()
 
 
 # --------------------------------------------------------------------------- #
@@ -339,8 +380,17 @@ def run(channel_options, n_position_sets, out_dir, snr, rep, nop,
         distinct_trajectories=False, traj_seed_offset=2000, traj_config=None,
         traj_method=None, variant_tag=None, layout_params=None,
         signal_type='sinusoid', save_channel_h=True,
-        env_cfg=None, env_seed_offset=3000, layout_fixed_seed=None):
+        env_cfg=None, env_seed_offset=3000, layout_fixed_seed=None,
+        field_n_traj=None, save_float32=False, only_sets=None):
+    """only_sets (opt-in, 24 Nov 2026): generate only these position-set indices of [start_set, end_set)
+    (e.g. the held-out deployments of a frozen split, for evaluation-only test copies)."""
     os.makedirs(out_dir, exist_ok=True)
+    if field_n_traj is not None and (not distinct_trajectories or layout_fixed_seed is not None):
+        raise ValueError("random_task.layout.field_n_traj needs distinct trajectories "
+                         "and a random (not pinned) layout")
+    n_sim = int(base.generate_params(options=channel_options[0])['n_traj'])
+    if field_n_traj is not None and int(field_n_traj) < n_sim:
+        raise ValueError(f"field_n_traj={field_n_traj} is below channel.n_traj={n_sim}")
 
     manifest = {
         'channel_options': channel_options,
@@ -360,6 +410,8 @@ def run(channel_options, n_position_sets, out_dir, snr, rep, nop,
         'layout_fixed_seed': layout_fixed_seed,
         'env_cfg': dict(env_cfg or {}),   # the sampling ranges actually used
         'environments': {},               # position_set_idx -> drawn environment
+        'field_n_traj': field_n_traj,     # trajectories the layout is fitted to
+        'save_float32': bool(save_float32),
     }
 
     # Shared mode: one trajectory ensemble per theta, reused by every set.
@@ -378,6 +430,9 @@ def run(channel_options, n_position_sets, out_dir, snr, rep, nop,
     # then every theta. A pinned layout is drawn once (see generate_one).
     _fixed_pos = None
     set_range = range(start_set, end_set)
+    if only_sets is not None:
+        keep = set(int(p) for p in only_sets)
+        set_range = [p for p in set_range if p in keep]
     for p in tqdm(set_range, desc="Position sets"):
         # layout_fixed_seed pins one array for every position set, so that only
         # the environment varies between deployments.
@@ -387,17 +442,31 @@ def run(channel_options, n_position_sets, out_dir, snr, rep, nop,
         # One environment per position set, seeded from the global set index.
         env_p = (sample_environment(env_seed_for(master_seed, p, env_seed_offset),
                                     env_cfg) if env_cfg else None)
+        if env_p is not None and env_cfg.get('drift'):
+            env_p = apply_drift(env_p, env_cfg['drift'],
+                                env_seed_for(master_seed, p, env_seed_offset))
         if env_p is not None:
             manifest['environments'][p] = dict(env_p)
         if distinct_trajectories:
             manifest['traj_seeds'][p] = traj_seed_for(master_seed, p, traj_seed_offset)
         for option in channel_options:
+            set_pos = None
             if distinct_trajectories:
                 trajectories = make_trajectories(
                     option, nop=nop,
                     physics_seed=traj_seed_for(master_seed, p, traj_seed_offset),
-                    traj_config=traj_config,
+                    traj_config=traj_config, n_traj=field_n_traj,
                 )
+                if field_n_traj is not None:
+                    # The layout is fitted to a field of field_n_traj trajectories
+                    # (so its scale does not depend on how many are simulated);
+                    # the first n_sim of them are simulated.
+                    _pe = apply_environment(base.generate_params(options=option), env_p)
+                    set_pos = random_sensor_positions(
+                        traj=trajectories, n_sensors=_pe['n_sensors'],
+                        hr0=_pe['ci']['hr0'], layout_seed=l_seed,
+                        **(layout_params or {}))
+                    trajectories = np.ascontiguousarray(trajectories[:, :n_sim])
             else:
                 trajectories = shared_traj[option]
             if layout_fixed_seed is not None and _fixed_pos is None:
@@ -432,7 +501,8 @@ def run(channel_options, n_position_sets, out_dir, snr, rep, nop,
                 signal_type=signal_type,
                 save_channel_h=save_channel_h,
                 env=env_p,
-                fixed_positions=_fixed_pos,
+                fixed_positions=_fixed_pos if set_pos is None else set_pos,
+                save_float32=save_float32,
             )
             manifest['positions'][(p, option)] = r_pos
 
@@ -464,14 +534,45 @@ def _env_cfg(rt):
     if env is None or not bool(env.get('enabled', False)):
         return None
     out = {}
-    for k in ('h0', 'c', 'c2_frac', 'k', 'hr0', 'ht_frac'):
+    for k in ('h0', 'c', 'c2_frac', 'k', 'hr0', 'ht_frac', 'zs', 'slope'):
         try:
             v = env[k]
         except Exception:
             continue
         if v is not None:
             out[k] = [float(v[0]), float(v[1])]
+    # Opt-in drift (drift test, 20 Nov 2026): a fixed-size change of the sound speed
+    # [m/s] and of the water depth [m] (tide; the source stays at the surface, the
+    # receivers keep their height above the bottom), with a random sign per
+    # deployment, applied on top of the sampled environment. Layouts and
+    # trajectories do not depend on the environment, so a run with drift is the
+    # same deployments recorded under a perturbed environment.
+    dr = {}
+    for k, key in (('c', 'drift_c'), ('h0', 'drift_h0')):
+        try:
+            v = env[key]
+        except Exception:
+            v = None
+        if v is not None and float(v) != 0.0:
+            dr[k] = float(v)
+    if dr:
+        out['drift'] = dr
     return out or None
+
+
+def _only_sets(rt):
+    """random_task.only_sets_file (opt-in): a JSON list of set indices, or a splits.json whose val and test
+    lists are taken (the held-out deployments). None when absent."""
+    try:
+        path = rt['only_sets_file']
+    except Exception:
+        return None
+    if not path:
+        return None
+    import json
+    with open(str(path)) as f:
+        sp = json.load(f)
+    return sorted(int(p) for p in (sp['val'] + sp['test'] if isinstance(sp, dict) else sp))
 
 
 def _opt(block, key, default):
@@ -500,6 +601,7 @@ def run_random_task(cfg):
     absolute_delay = bool(ch.get('absolute_delay', False))
     matched_filter = bool(ch.get('matched_filter', False))
     save_channel_h = bool(ch.get('save_channel_h', True))
+    save_float32 = bool(ch.get('save_float32', False))
     # Probe length; filter() needs signal_n >= 2 * Lf.
     signal_n = int(ch.get('signal_n', 1024))
     B = ch.get('B', None)
@@ -552,7 +654,7 @@ def run_random_task(cfg):
     print(f"  signal_type        : {signal_type}"
           f"{f' (band {chirp_band})' if chirp_band else ''}")
     print(f"  matched_filter     : {matched_filter}")
-    print(f"  save channel_h     : {save_channel_h}")
+    print(f"  save channel_h     : {save_channel_h}   records float32: {save_float32}")
     print(f"  probe length       : {signal_n} samples (needs >= 2*Lf = {2*Lf})")
     print(f"  absolute_delay     : {absolute_delay}"
           f"   [unambiguous range < c/df = {_c/df:.0f} m;"
@@ -582,6 +684,9 @@ def run_random_task(cfg):
         env_cfg=_env_cfg(rt),
         env_seed_offset=_opt(rt, 'env_seed_offset', 3000),
         layout_fixed_seed=_opt(rt.get('layout', {}), 'fixed_seed', None),
+        field_n_traj=_opt(rt.get('layout', {}), 'field_n_traj', None),
+        save_float32=save_float32,
+        only_sets=_only_sets(rt),
         distinct_trajectories=distinct_trajectories,
         traj_seed_offset=traj_seed_offset,
         traj_config=cfg,

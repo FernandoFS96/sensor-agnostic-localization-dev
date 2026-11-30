@@ -36,6 +36,7 @@ channel:
   absolute_delay: false   # keep the absolute time of flight
   matched_filter: false   # correlate the record with the transmitted probe
   save_channel_h: true    # also save the raw channel responses (channel_h_*.npy)
+  save_float32: false     # save the filtered records in float32 (half the disk)
   signal_n: 1024          # probe length [samples], at least 2 * (B/df + 1)
   B: null                 # bandwidth [Hz]; null keeps 10000
   chirp_band: null        # [f0, f1] in normalized frequency; null uses [0.02, 0.45]
@@ -90,6 +91,9 @@ random_task:
     scale_jitter: 0.0    # relative jitter of the aperture
     min_span: 20.0       # minimum array span [m]
     fixed_seed: null     # an int pins one array for every deployment
+    field_n_traj: null   # distinct mode: fit the array to this many trajectories
+                         # and simulate the first channel.n_traj of them
+                         # (keeps the layout scale independent of n_traj)
   # Optional propagation environment drawn per deployment; each value is a
   # [lo, hi] range (lo == hi fixes it). Disabled, the channel defaults are used.
   environment:

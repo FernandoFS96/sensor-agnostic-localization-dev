@@ -307,7 +307,7 @@ def build_geometry_samples(set_dirs_by_id, ids, thetas, delay_cfg=None):
 
 def run_geometry(data_root, set_dirs, thetas, save_base,
                  n_train, n_val, n_test, splits_file=None, shuffle_seed=42,
-                 delay_cfg=None):
+                 delay_cfg=None, pools=("train", "val", "test")):
     set_dirs_by_id = {set_index(sd): sd for sd in set_dirs}
 
     if splits_file and os.path.exists(splits_file):
@@ -329,7 +329,7 @@ def run_geometry(data_root, set_dirs, thetas, save_base,
     os.makedirs(save_dir, exist_ok=True)
 
     meta = {"thetas": thetas, "split": split}
-    for pool in ("train", "val", "test"):
+    for pool in pools:
         samples, gids, ths, tau, ns = build_geometry_samples(
             set_dirs_by_id, split[pool], thetas, delay_cfg=delay_cfg)
         if pool == "train":
@@ -553,6 +553,9 @@ def main():
                     help="tap offset from channel.filter()'s np.roll(h, 50)")
     ap.add_argument("--delay-thresh", type=float, default=0.30,
                     help="first-arrival threshold, fraction of the record peak")
+    ap.add_argument("--pools", default="train,val,test",
+                    help="geometry mode: the pools to build (opt-in 'val,test' for evaluation-only copies "
+                         "that hold only the held-out position sets)")
     ap.add_argument("--splits-file", default=None,
                     help="Reuse a frozen splits.json instead of recomputing.")
     args = ap.parse_args()
@@ -639,7 +642,7 @@ def main():
         print("\n--- GEOMETRY (held-out layouts, interp/extrap) ---")
         run_geometry(data_root, set_dirs, thetas, save_base,
                      n_tr_g, n_va_g, n_te_g, splits_file=args.splits_file,
-                     delay_cfg=delay_cfg)
+                     delay_cfg=delay_cfg, pools=tuple(p.strip() for p in args.pools.split(",") if p.strip()))
 
     print("\nDone.")
 
