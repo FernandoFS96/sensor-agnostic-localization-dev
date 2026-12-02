@@ -31,13 +31,14 @@ calibration pass of another transit of the same deployment. Per benchmark:
   closer on 99% of transits), ahead of errors-in-variables under GPS noise (-0.39 m at 5 m). Caveats: both range
   features are tap indices on a 4.99 m grid without peak interpolation, and read jointly they carry sub-cell
   information (floor 0.42 m with true positions and environment, vs 1.20 from the peak alone; 30 November): the
-  margin over peak-only LS is decided by this processing artifact, which a real system would remove by interpolating
-  the peak (decision pending, options A / B / C); with 7 of 10 sensors lost the classical fit is 3x better.
+  margin over peak-only LS comes largely from this (user decision 30 November: option A, a short disclosure in the
+  methods, results and an appendix; no re-extraction); with 7 of 10 sensors lost the classical fit is 3x better.
 - **B3 / B3-env** (unknown sensor positions, clean direct-path ranges: a trilateration problem): with exact labels
   least squares wins B3 in the mean at 20-30 points (the learned model fails more often on nearly straight
   calibration tracks) and the two are level on B3-env; the learned model is better on the typical deployment, ahead
   under GPS noise, and ahead when it extends its own flagged calibrations. The two-candidate add-on removes most of
-  the straight-track failures (seed 0: B3 3.16 m vs LS 4.67 at 30 points; seeds running).
+  the straight-track failures (B3, 5 seeds: 3.24 m vs LS 4.67 at 30 points, ahead at every calibration size, under
+  GPS noise and with sensors lost; B3-env seeds running).
 
 The four arguments for the learned models approved by the user are in 13.23; points 3 and 4 need rewording (open
 issue 7, still open).
@@ -181,7 +182,8 @@ fit given the layout on the same transits, donors and noise draws; `budget_merge
   jointly (k = first arrival - peak in cells depends on where the arrival falls inside the cell): 0.42 m
   (`floor_check_joint.py`, a diagnostic). The 320k model (0.82 on the same transits) uses part of that sub-cell
   information, the 160k model (1.19) hardly any. So the margin over LS comes from a processing artifact that a real
-  system would remove by interpolating the peak; the same features feed B3 / B3-env. Decision pending (below).
+  system would remove by interpolating the peak; the same features feed B3 / B3-env. Decided: option A (wording in
+  the 30 November 12:30 log entry).
 
 **B3** (chirp, random layouts, one known environment, sensor positions unknown; d96 transplant, 160k, 5 seeds; LS =
 sensor positions fitted with the known environment, mirror resolved per sensor; ranging floor 2.82):
@@ -224,17 +226,44 @@ vs 8.11 / 10.87 (level). Median sensor-position error at 30 / 40 / 50 points 1.6
 
 **Two-candidate add-on** (user decision 28 November: an add-on remedy for the straight-track ambiguity, not the basis
 of the main tables; LS already resolves the mirror per sensor, so this is parity with LS, not extra information).
-Seed 0 on B3 (`twocand_paired_b3.log`), exact labels:
+B3, 5 seeds (`mfin_paired_b3.log`, `mfin_b3_intervals.log`; 1 December 00:58), exact labels:
 
 | Calibration points | 20 | 30 | 40 | 50 |
 |---|---|---|---|---|
-| Two candidates (seed 0) | **8.62** | **3.16** | **2.89** | **2.88** |
-| Control, same extra steps | 26.60 | 5.67 | 3.34 | 2.96 |
+| Two candidates, 5-seed mean (sd) | **8.94** | **3.24** (0.10) | **2.97** (0.09) | **2.92** (0.08) |
+| Two candidates, 5-seed ensemble | 8.49 | 3.01 | 2.76 | 2.71 |
+| Main B3 model (single candidate), 5-seed mean | 27.55 | 5.86 | 3.48 | 3.05 |
 | LS, known environment | 18.18 | 4.67 | 3.49 | 3.21 |
-| Two candidates - LS (transits closer) | -9.56 (81%) | -1.52 [-1.92, -1.17] (81%) | -0.60 (80%) | -0.33 (78%) |
+| Two candidates - LS / transits closer | -9.24 [-10.60, -7.97] / 77% | -1.44 [-1.84, -1.09] / 76% | -0.52 [-0.62, -0.45] / 73% | -0.29 [-0.33, -0.25] / 71% |
 
-Straightest 20% of tracks at 30 points: failures 1.12% vs 7.3-8.2% (finals / control) and 2.67% (LS). No
-handedness shortcut (28 November log entry). Seeds B3 s1-4 and B3-env s0-4 are training (below).
+At 30 points: GPS 2 m 5.07 vs LS 9.23 / EIV 8.58 (-3.51 vs EIV, 69%); 5 m 9.68 vs 22.19 / 18.80 (-9.12, 58%) (main model
+7.55 / 11.83). Sensors lost 3 / 5: 4.15 / 6.24 vs LS 5.90 / 7.80 (main model 7.12 / 9.96: the add-on turns this row from
+behind to ahead). 90% coverage 0.95 (exact), 0.94-0.95 (GPS 2 m), 0.90 (GPS 5 m). Sensor-position error at 30 points median
+0.28 / mean 0.80 m (main model 0.49 / 3.74), 90% interval covers 0.94. Validation / test halves at 30 points 3.34 / 3.13.
+Failed transits (> 20 m) at 30 points 0.25% vs main 1.67% / LS 0.81% (straightest 20%: 1.03% vs 7.79% / 2.67%); at 20
+points 3.55% vs 12.00% / 6.61% (`straight_mix2_b3.log`). Extend when flagged (own sd > 10 m, 5.4% of transits, catches
+86% of failures): 2.99 vs LS 3.83 at 31.1 points on average, -0.84 [-0.97, -0.74], 93% of deployments
+(`extend_mix2_b3.log`). Context-ablation controls (empty / permuted labels / foreign context): 540-720 m vs 3.2-3.4 m
+(`mfin_b3_controls.log`). No handedness shortcut (28 November log entry).
+
+B3-env, five two-candidate seeds 0, 1, 2, 3, 5 (user decision 1 December 22:50: seed 5 replaces seed 4, not converged;
+`mfin_paired_b3e5.log`, `mfin_b3e5_intervals.log`; 2 December 00:58), exact labels, LS = positions and environment fitted:
+
+| Calibration points | 20 | 30 | 40 | 50 |
+|---|---|---|---|---|
+| Two candidates, 5-seed mean (sd) | **12.86** | **4.89** (0.30) | **4.04** | 3.83 |
+| Two candidates, 5-seed ensemble | 12.19 | 4.49 | 3.68 | 3.46 |
+| Single candidate, 5-seed mean | 23.57 | 6.50 | 4.39 | 3.93 |
+| LS, positions and environment fitted | 25.43 | 6.56 | 4.29 | **3.69** |
+| Two candidates - LS / transits closer | -12.57 [-13.68, -11.54] / 63% | -1.67 [-1.93, -1.42] / 53% | -0.25 [-0.33, -0.17] / 45% | +0.13 [+0.08, +0.20] / 38% |
+
+At 30 points: GPS 2 m 7.32 vs EIV 11.22 (-3.90 [-4.40, -3.42]); 5 m 12.23 vs 21.28 (-9.05 [-9.99, -8.16]). Sensors lost
+3 / 5: 6.08 / 8.80 vs LS 8.11 / 10.87. 90% coverage 0.95 (exact), 0.88 (GPS 5 m). Sensor-position error median 1.15-1.25 m,
+90% interval covers 0.93. Validation / test halves 4.96 / 4.82. Failed transits at 30 points 1.04% vs LS 2.75%. Extend when
+flagged (11.8% of transits, catches 73% of failures): 4.10 vs LS 4.87 at 32.4 points, -0.77 [-0.84, -0.69], 66% of
+deployments. AOR controls (`aor_controls_summary_b3em5.log`): noise x133, zero x132, target order x1.00, full order
+x4.53 mean / x1.08 median. At 50 points LS leads (+0.13 m, closer on 62% of transits): the add-on's gain is in the
+failure tail at 20-40 points, not at 50.
 
 ### Input-side control protocol (the AOR protocol; `aor_controls_summary.log`, eval seed 0)
 
@@ -294,10 +323,23 @@ Error ratio = control MAE / intact MAE on the same transits, mean (sd) over trai
 - Calibration-label noise U(0, 5) m in every final run (its cost on exact labels is not isolated; open issue 4
   wording).
 - B1 MFP row reported either way, as the exact-physics reference for a known environment (27 November).
-- Two-candidate geometry: an add-on, not the basis of the main tables (28 November).
+- Two-candidate geometry (1 December, replaces the 28 November "add-on only" decision): if B3-env holds, both rows go
+  in the main B3 / B3-env tables, the two-candidate model as the learned row and the single-candidate model directly
+  below as the ablation; LS unchanged. "Holds" (fixed before the B3-env suite, same rule as for B3): the 5-seed mean at
+  30 points at least 10% below the single-candidate model (6.50 m) and not worse beyond seed noise at 40 / 50 points.
+  Headline = 5-seed mean, not the ensemble. Text: one factual sentence that the second candidate was added after the
+  single-Gaussian head was found to average mirror solutions on straight tracks, and that it matches LS's per-sensor
+  mirror check (parity, not new information). If B3-env does not hold: B3 tables as above, B3-env stays single-candidate.
+  1 December 22:50 (user decision): B3-env is reported like B3 with five two-candidate seeds 0, 1, 2, 3, 5 (seed 5 in
+  place of seed 4, whose localizer had not converged in the budget: best val 6.81 vs 3.93-4.78). Outputs `mfin_b3e5_*`,
+  `aorc_b3em5`; the 0-4 outputs `mfin_b3e_*` are kept on disk. The two-candidate model is the learned row on B3 and B3-env,
+  the single-candidate model the ablation row below it.
 - Tone depth drift: not in the finals; a separate tone B2 augmentation experiment later; drift is a limitation with
   the same-transit fallback as mitigation (24 November).
 - Mismatch test: SNR conditions set aside; whether mismatch is reported is the user's decision.
+- Chirp features: option A (30 November): ranges read at sample resolution are disclosed in the methods, one sentence
+  in the chirp B2 results, floors in an appendix; no re-extraction or retraining. Measured wording, not self-deprecating.
+- Timing measurements only on an idle machine (30 November).
 - Baseline realism: classical baselines use real-practice methods only (box likelihood excluded).
 - Learned prior + physics polish: at most a last-minute add-on.
 - Run practice: diagnostics first, report before code changes, plan before long runs; `setsid nohup`; two training
@@ -345,29 +387,29 @@ Error ratio = control MAE / intact MAE on the same transits, mean (sd) over trai
 
 ### Pending (30 November)
 
-**Running** (`queue_mix2_b3.sh`, log `queue_mix2_b3.log`, training since 30 November 09:46): two-candidate seeds B3
-s1-4 and B3-env s0-4, then their suites (`mfin_*`, paired vs LS / EIV, extend-when-flagged, straight-track
-breakdown). Expected: B3 about 21:00-23:00 on 30 November, B3-env about 14:00-17:00 on 1 December. Then the add-on's
-AOR controls (`queue_aor_controls.sh b3m b3em`, minutes).
+**Running** (`queue_mix2_b3.sh`, log `queue_mix2_b3.log`): the two-candidate B3 suite is done (1 December 00:58, table
+above); B3-env s0-2 trained, s3-4 training (s3 about 13:40, s4 about 17:30 on 1 December), then the B3-env suite
+(about 19:30). Then the idle-machine timing (`queue_timing.sh`), then the add-on's AOR controls
+(`queue_aor_controls.sh b3m b3em`, minutes).
 
 **Essential runs left: none.** Every main-table number above is final.
 
 **Decisions for the user:**
 - Mismatch results (13.32, tone and chirp halves, at the 160k models): reported or not. If reported, rescore the
   learned side with the 320k models (about 1 h of GPU evaluation; MFP / LS sides unchanged).
-- **Chirp features (most important):** the learned chirp advantage over LS comes from sub-cell information in the
-  two quantized ranges (joint floor 0.42 m, 30 November log). Options: (A) caveat only; (B) classical side on
-  interpolated peaks re-extracted from the raw records (real-practice processing, CPU, test deployments; learned side
-  unchanged); (C) re-extract every chirp feature with interpolation and retrain chirp B2 (about a day of GPU) and
-  possibly B3 / B3-env (several days). Affects argument 2 and the chirp, B3 and B3-env comparisons with LS.
-- Prominence of the two-candidate add-on once its seeds land.
+- Argument 2 (chirp) rewording, now that option A is decided (chirp features disclosed, 30 November 12:30).
+- Prominence of the two-candidate add-on: decided 1 December (Decisions in force); only the B3-env check is left.
 - Extend-when-flagged rows (B3 / B3-env) and the LS-fallback hybrid what-if: main text, appendix or out.
 - Footnotes: B1+B2 bound below the 320k context model; chirp 7-lost caveat.
 - Rewording of arguments 3 and 4 (open issue 7): drafts in the 30 November 11:30 log entry, for the user to edit;
   arguments 1 and 2 need rewording too (1 is withdrawn as stated; a cost-based replacement needs the timing run).
 - Tutor Claude Doc (results summary of 23 November) is out of date; update only with the user's go.
 
-**Optional, not run:** inference timing (the cost argument: milliseconds vs minutes of CPU per deployment), extend
+**Done 1 December:** inference timing (17:40, VALID, idle machine; numbers in argument 1's draft and the 1 December 18:20
+log entry). Add-on AOR controls (18:28), B3-env seed 5 and the swapped-seed B3-env suite (2 December 00:58) also done.
+**No runs are running or left** unless the user decides to report mismatch (about 1 h of GPU rescoring).
+
+**Optional, not run:** extend
 when flagged under GPS noise, an EIV-style MFP (reviewer-proofing the tone GPS-noise rows), the tone depth-drift
 augmentation experiment.
 
@@ -4452,8 +4494,9 @@ CPU core each (290-650 s per deployment depending on the machine load), before t
 learned model's inference time is not measured yet ([X] in the draft). Draft:
 "Narrowband tone pingers are cheap and low-power but give no travel times, so a classical method has to invert the full
 acoustic field: matched-field processing (MFP) with the exact forward model, which fits the environment to the
-calibration pass with about 1 100 forward-model runs per deployment (minutes of CPU) and then searches the source
-position of every point. The learned model replaces both searches with a single forward pass ([X] ms per deployment),
+calibration pass with about 1 100 forward-model runs per deployment (about 1.5 min of one CPU core) and then searches the
+source position of every point. The learned model replaces both searches with a single forward pass (25 ms on one CPU
+core, 2.5 ms on a GPU, per deployment),
 without losing accuracy. With exact calibration positions it matches this strong MFP: 1.30 against 1.43 m on tone B2
 (paired difference -0.13 m [-0.20, -0.07]; medians 1.09 and 1.11 m), and 2.35 against 2.30 m on B1+B2, where both the
 array layout and the environment are unseen (-0.05 m [-0.17, +0.07]; MFP is better on the typical deployment, the
@@ -4465,3 +4508,130 @@ layouts and environments covers B1+B2 and stays within 0.10 m of the B2 speciali
 Scope sentence (here or in the limitations; only if mismatch is reported, then rescored at 320k): "These results hold
 inside the simulated prior; outside it MFP is the more robust method (rougher seabed than in training, theta 0.2:
 learned 22.8 m against MFP 3.4 m)."
+
+**30 Nov 12:10: feature-shuffle test on the chirp 320k models done (`feature_perm_b2c_320k.log`, CPU, 4800 transits,
+eval seed 0).** Target feature shuffled within its transit, context intact; intact -> shuffled, s0 / s1 / s2:
+first-arrival range 0.89 / 0.81 / 0.74 -> 64.1 / 32.3 / 31.5 m (x72 / x40 / x42; at 160k it was x10-15); peak range x151-191;
+log amplitude x1.03-1.05; delay spread x1.04-1.10; both ranges x179-214. Gate-closed ablation 320k: first arrival x23, peak
+x38. Reading: the 320k model leans on the first arrival 3-5x more than the 160k model, while amplitude and spread still
+carry almost nothing. This confirms the 11:10 reading: the gain from 160k to 320k on chirp is the model learning the
+sub-cell information in the first-arrival / peak pair (joint floor 0.42 m), not a new feature or a prior.
+
+**30 Nov 12:30: user decisions: chirp features option A (disclose, no re-extraction or retraining; wording measured, not
+self-deprecating); inference timing only on an idle machine.**
+Chirp wording, draft:
+- Methods (data, every chirp benchmark): "For the chirp signal, four delay features per sensor are taken from the
+  pulse-compressed record: the range of the strongest arrival, the range of the first arrival above 30% of the peak,
+  the log peak amplitude and the RMS delay spread. Ranges are read at the record's sample resolution (4.99 m)."
+- Results (chirp B2), after the comparison with least squares: "Part of this margin comes from reading the two range
+  features together: on the same sample grid, their offset carries sub-sample timing that the peak-range fit does not
+  use (Appendix X)."
+- Appendix X (short table + one sentence): per-point ranging floors with the true sensor positions and environment, 800
+  transits: least squares on the peak range 1.38 m, quantization-aware likelihood on the peak range 1.20 m, both ranges
+  jointly 0.42 m; learned model 0.82 m with 10 calibration points and the environment inferred; amplitude and delay
+  spread carry little (shuffling them costs 3-10%).
+Timing: `scratch/context_diag/timing_inference.py` (one deployment = 10 calibration points + 50 target points; learned
+tone B2 320k s0 in float32 on the GPU at batch 1 and 64 and on one CPU core; MFP strong search = one environment fit +
+replica table on one core, as in b2_focal's workers, + the 50-point position search on the GPU as in b2_mfp; checks the
+machine state at start and end and prints VALID / INVALID). Smoke test (CPU, tiny settings) passed. Waiter
+`queue_timing.sh` (log `queue_timing.log`, launched 11:22): after "=== MIX2 SEEDS DONE", two idle checks 2 min apart (no
+GPU compute process, GPU utilization < 5%, load < 4), then `timing_inference.log`, marker "=== TIMING DONE". The add-on's
+AOR controls (b3m / b3em) must wait for that marker. Correction to the 12:00 entry: the 290-650 s per deployment in the
+MFP fit logs covers TWO environment fits and two replica tables (the leave-one-transit-out protocol) under a loaded
+machine, so one deployment's fit is about half of that; the timing run gives the clean number for argument 1.
+
+**30 Nov 13:00: draft rewording of argument 2 of 13.23 (user request; option A for the chirp features).** Was "matching a
+near-optimal, expert-built pipeline where the physics is trivially simple". Draft:
+"With chirp signals the classical route is direct: the arrivals give ranges, the environment enters through two numbers
+(sound speed and a depth offset), and robust least squares fits them from the calibration pass. Here the learned model
+is at least as accurate and degrades less when the calibration is imperfect. On chirp B2 it localizes to 0.81 m against
+1.42 m for least squares with exact calibration positions (part of this margin comes from reading both range features
+jointly, Section X), and it stays ahead of an errors-in-variables fit that is told the GPS error (0.93 against 1.55 m at
+2 m, 1.34 against 1.72 m at 5 m) and when the calibration pass is recorded in a drifted environment (1.85 against 2.90 m
+under the strongest drift). When the sensor positions are unknown the task becomes trilateration, where least squares is
+hard to beat: with exact labels it leads B3 in the mean at 30 calibration points (4.67 against 5.86 m), whose learned
+mean is set by a few failed calibrations on nearly straight tracks, and the two are level on B3-env (6.50 against
+6.56 m). The learned model is nevertheless better on most deployments (76% on B3, 62% on B3-env), clearly ahead under GPS
+noise (5 m: 11.8 against 18.8 m on B3, 13.0 against 21.3 m on B3-env), and its own uncertainty identifies the failing
+calibrations: extending only those to 50 points beats least squares at the same average number of calibration points
+(B3 3.17 against 3.73 m, B3-env 4.22 against 4.73 m)."
+Optional sentence, depending on the add-on's prominence (update to 5 seeds): "[With the two-candidate geometry head
+(Section Y) the learned model also leads B3 in the mean: 3.24 against 4.67 m at 30 points (5 seeds).]"
+For the limitations section, not the argument: "With most sensors lost (7 of 10) the classical fit is the more robust
+(5.6 against 15.4 m on chirp B2)."
+
+**1 December 11:10: two-candidate add-on, B3 5-seed suite done (00:58).** Best validation s0-4 2.95 / 3.05 / 3.26 / 2.94 /
+3.09 m. Test, exact labels, 5-seed mean (sd) at 20 / 30 / 40 / 50 points: 8.94 / 3.24 (0.10) / 2.97 (0.09) / 2.92 (0.08)
+vs LS 18.18 / 4.67 / 3.49 / 3.21 and the single-candidate main model 27.55 / 5.86 / 3.48 / 3.05; paired vs LS at 30
+points -1.44 [-1.84, -1.09], closer on 76% of transits. Seed 0's 3.16 was slightly the best seed. The add-on is ahead
+of LS at every calibration size, under GPS noise (5 m: 9.68 vs EIV 18.80) and with 3 / 5 sensors lost (4.15 / 6.24 vs
+5.90 / 7.80, where the main model was behind). Full table in Current state. B3-env: s0-2 trained (best val 4.00 /
+3.94 / 4.04), s3-4 training, suite about 19:30.
+
+**1 December 11:45: straight calibration tracks on the 320k finals (user question, CPU, evaluation only;
+`straight320_{b2,b12,b2c}.log`).** The 26 November result holds for the final models: no link on tone B2, tone B1+B2 or
+chirp B2. Mean error Q1 (straightest 20%) / Q5: tone B2 1.32 / 1.30, B1+B2 2.40 / 2.30, chirp B2 0.82 / 0.82; failure
+AUC 0.50-0.52; the worst 1% sit in Q1 at chance (16-25%); Spearman 0.00 +- 0.01. The gate-closed ablation and the bound
+are flat too. B1 (160k finals, unchanged): the weak link of 27 November is shared by the gate-closed ablation, so it
+comes from the deployment, not the calibration. The straight-track failure is specific to B3 / B3-env, where the
+calibration has to fix the sensor positions.
+
+**1 December 17:40: two-candidate add-on, B3-env 5 seeds (suite done 17:09 except failgeo / extend / straight, running).**
+Best validation s0-4 4.00 / 3.94 / 4.04 / 4.78 / 6.81 m (single-candidate finals 4.28 / 4.32 / 4.14 / 4.36 / 4.82; both
+still falling at epoch 24 of 24). Test, exact labels, per seed and 5-seed mean, vs single candidate (5-seed mean) and LS
+(positions and environment fitted):
+
+| Points | Two candidates s0-s4 | Mean | Single candidate | LS | Two cand. - LS / transits closer |
+|---|---|---|---|---|---|
+| 20 | 12.68 12.64 12.77 13.57 15.48 | **13.43** | 23.57 | 25.43 | -12.00 [-13.12, -10.98] / 55% |
+| 30 | 4.79 4.78 4.75 5.42 7.59 | **5.47** | 6.50 | 6.56 | -1.09 [-1.35, -0.84] / 39% |
+| 40 | 3.92 3.90 3.99 4.54 6.84 | 4.64 | 4.39 | 4.29 | +0.34 [+0.27, +0.42] / 28% |
+| 50 | 3.72 3.66 3.77 4.36 6.68 | 4.44 | 3.93 | 3.69 | +0.75 [+0.69, +0.81] / 20% |
+
+Seed 4 is uniformly worse (median transit error 6.0-6.3 m at 30-50 points vs 3.1-3.7 for s0-3 and 3.1-3.9 for the single
+candidate); its geometry is as good as the others (validation sensor error 1.57 m at epoch 24, s0 1.58) and its
+validation localization error lagged throughout (8.79 at epoch 16 vs 6.07-6.65), so its localizer had not converged in the
+160k budget. Seeds 0-3 have a lower per-seed median than the single candidate at every n and fewer failures at 30 points
+(0.8-1.6% vs 1.6-2.1%). GPS noise at 30 points: 2 m 7.83 vs EIV 11.22 (single 8.77); 5 m 12.63 vs EIV 21.28 (single
+13.04). Sensors lost 3 / 5 at 30 points: 6.69 / 9.48 vs LS 8.11 / 10.87 (single 7.93 / 11.06). 90% coverage 0.95.
+Decision rule of 1 December: 30 points passes (5.47 vs threshold 5.85, -16%); at 40 / 50 points the 5-seed mean is worse
+by 0.25 / 0.51 m, inside the two-candidate seed spread (sd about 1.3) but only because seed 4 inflates that spread.
+Reported to the user for the table decision.
+
+**1 December 18:20: inference timing done (`timing_inference.log`, 17:39-17:44, VALID: no other GPU process, load 0.08 /
+1.14 at start / end).** One deployment = 10 calibration points + 50 target points, tone B2 320k s0, float32. Learned: GPU
+batch 1 median 2.49 ms (p10 2.47, p90 2.56); one CPU core batch 1 25.1 ms; GPU batch 64 16.8 ms per batch (0.26 ms per
+deployment). Strong-search MFP (3 deployments): environment fit 79-86 s of one CPU core (1 108-1 191 forward-model runs,
+about 72 ms each), replica table 9-13 s, position search of the 50 points 82 ms on the GPU; about 92-99 s per deployment
+in total, so about 3 800 times the learned model on the same single CPU core. This replaces the 290-650 s read from the
+loaded-machine fit logs. Argument 1's draft is filled in.
+**1 December 18:12: one extra B3-env two-candidate seed (s5) launched (user request, `queue_mix2_b3e_s5.sh`, log
+`queue_mix2_b3e_s5.log`):** same recipe, then exact-label evaluations n 20/30/40/50 (`mfin_b3e_s5_n*`). Expected about
+21:00-22:00. The add-on's AOR controls (b3m, b3em) launched 18:14 alongside (evaluation only).
+
+**1 December 21:05: add-on AOR controls done (18:28, `aor_controls_summary.log`, 30 points, 5 seeds).** B3 two-candidate:
+3.24 m, noise x199 (sd 6), zero x198, target order x1.00, full order x7.34 mean / x1.06 median; B3-env: 5.47 m, noise
+x123 (sd 22, seed 4), zero x122, target order x1.00, full order x4.25 / x1.08. Same pattern as the single-candidate
+finals (full order = canonical-frame flips in a few deployments, medians unchanged). B3-env seed 5 at epoch 21 of 24:
+validation 4.38 m (s0-2 at epoch 20: 4.48-4.84; s4 7.47), i.e. tracking the good seeds.
+
+**1 December 22:45: B3-env two-candidate seed 5 done (21:22).** Best validation 3.93 m (the best of the six seeds). Test,
+exact labels, eval seed 0, same transits: n20 12.63, n30 4.69, n40 3.85, n50 3.62 m (90% coverage 0.95-0.94). So seed 4 was
+a one-off: five of six seeds sit at 4.69-5.42 (n30) and 3.62-4.36 (n50), seed 4 at 7.59 / 6.68.
+| Points | 6-seed mean | Seed median | s0-3 + s5 mean | Single candidate (5 seeds) | LS |
+|---|---|---|---|---|---|
+| 20 | 13.30 | 12.73 | 12.86 | 23.57 | 25.43 |
+| 30 | 5.34 | 4.79 | 4.89 | 6.50 | 6.56 |
+| 40 | 4.51 | 3.96 | 4.04 | 4.39 | 4.29 |
+| 50 | 4.30 | 3.75 | 3.83 | 3.93 | 3.69 |
+Table decision back to the user (recommendation: all six seeds reported, no seed dropped; seed 4 named as not converged
+within the budget, flagged by its validation error).
+
+**1 December 22:50: user decision, B3-env two-candidate reported with seeds 0, 1, 2, 3, 5 (seed 5 replaces seed 4), the same
+way as B3.** `queue_mix2_b3e_swap.sh` (log `queue_mix2_b3e_swap.log`, launched 22:45) reruns the B3-env suite with those
+seeds (tags `mfin_b3e5_*`; seed 5 at train_seed index 4; geometry keys s5_* renamed s4_*), then the AOR controls
+(`aorc_b3em5`, `aor_controls_summary_b3em5.log`; `aor_controls_summary.py` gained the `b3em5` name). Seeds 0 / 1 reproduce
+exactly (n20 12.68 / 12.64). Expected about 01:00-01:30 on 2 December.
+
+**2 December 09:10: B3-env swap suite done (00:58); results in Current state (two-candidate add-on, B3-env table).** All
+result runs planned for the paper are now in.
