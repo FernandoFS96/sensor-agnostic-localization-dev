@@ -20,7 +20,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__)); REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 O = os.path.join(REPO, "output/eval_paper/context_diag")
 NAMES = {"b2": "tone B2", "b12": "tone B1+B2", "b1": "tone B1 (theta 0.1)", "b2c": "chirp B2", "b3": "B3 (30 pts)",
-         "b3e": "B3-env (30 pts)", "b3m": "B3 two-candidate add-on (30 pts)", "b3em": "B3-env two-candidate add-on (30 pts)"}
+         "b3e": "B3-env (30 pts)", "b3m": "B3 two-candidate add-on (30 pts)", "b3em": "B3-env two-candidate add-on (30 pts)",
+         "b3em5": "B3-env two-candidate, seeds 0-3 + 5 (30 pts)"}
 CTRL = ("noise", "zero", "order_tgt", "order")
 benches = sys.argv[1:] or list(NAMES)
 for bn in benches:
