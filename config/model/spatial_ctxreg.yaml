@@ -27,6 +27,24 @@ spatial:
   ctx_share: false     # true: one sensor encoder for context and target points (8.2 M)
   ctx_attn_layers: null  # target-encoder layers (from 1) preceded by a context attention; null = all
   set_ffn_mult: 4       # feed-forward width of the sensor-set layers, in units of set_d_model
+  # Kernel of the target-to-calibration attention (ctx_mode attn|both; opt-in 4 Dec 2026, notes/fska_pfn,
+  # src/models/spectral_attn.py): softmax = nn.MultiheadAttention (every earlier run) | stationary_rff |
+  # fska | paired_offset | fska_scaled = learned Q/K/V/output maps with a positive random-Fourier kernel
+  # whose frequencies a per-head RealNVP flow learns (fska_scaled: ELU(sqrt(m) f) + 1, opt-in 4 Dec 2026)
+  # | uniform = the output map of the mean learned value over the valid keys (control, 4 Dec 2026).
+  # The spectral_* keys apply to the four spectral kernels only.
+  ctx_kernel: softmax
+  spectral_pairs: 32            # frequency pairs m per head (2 m Fourier features)
+  spectral_flow_depth: 3        # affine coupling layers per head (alternating even/odd masks)
+  spectral_flow_hidden: 32      # units of the one hidden (tanh) layer of the scale and shift networks
+  spectral_scale_bound: 2.0     # coupling log-scale s = bound * tanh(raw / bound)
+  spectral_kl_weight: 0.001     # loss += weight * R, R = mean over draws, heads, blocks of log q(w) - log p(w)
+  spectral_prior_components: 10 # reference density p per head: Gaussian mixture, diagonal components
+  spectral_prior_trainable: true
+  spectral_prior_floor: 0.01    # lower bound of the mixture components' standard deviations
+  spectral_rho: 0.9             # stationary_rff / paired_offset: kernel 1 + rho * (Fourier inner product)
+  spectral_eval_seed: 173       # fixed evaluation base noise (a saved buffer, the same draws every evaluation)
+  spectral_phase: sqrt_d        # phase x . w / sqrt(head width) in radians, no clipping (only convention)
   # Unknown sensor positions (B3): estimate them from the context (needs model.frame=absolute;
   # the true positions enter only an auxiliary loss). Geometry stage size: 0.63 M.
   ctx_geometry: false

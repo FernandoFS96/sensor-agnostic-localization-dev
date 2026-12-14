@@ -1084,6 +1084,18 @@ def main(cfg: DictConfig):
                          f"scale; train on the cell the training.init_from checkpoint was trained on")
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[{model_name}] convention={conv}  params={n_params/1e6:.2f}M  device={device}")
+    # Context-attention kernel (ctxreg spatial.ctx_kernel): parameter counts of the blocks.
+    _ca = getattr(model, "ctx_attn", None)
+    spectral = bool(getattr(model, "spectral", False))
+    if _ca is not None:
+        _cnt = lambda mods: sum(p.numel() for m_ in mods for p in m_.parameters())
+        _msg = (f"[{model_name}] context attention: kernel={getattr(model, 'ctx_kernel', 'softmax')}, "
+                f"{len(_ca)} blocks, {_cnt(_ca.values()) / 1e6:.3f}M parameters")
+        if spectral:
+            _msg += (f" (flows {_cnt(b.flow for b in _ca.values()) / 1e6:.3f}M, reference mixtures "
+                     f"{_cnt(b.prior for b in _ca.values()) / 1e6:.3f}M); spectral settings {model.spectral_cfg}, "
+                     f"penalty weight {model.spectral_kl_weight:g}")
+        print(_msg)
 
     opt = t.optim.AdamW(model.parameters(), lr=cfg.training.lr,
                         weight_decay=cfg.training.weight_decay)
@@ -1111,6 +1123,20 @@ def main(cfg: DictConfig):
     with open(log_path, "w") as f:
         f.write("epoch,train_loss,train_nll,train_kl,train_mae,"
                 "val_loss,val_nll,val_kl,val_mae,lr,sec\n")
+    # Spectral context attention: its own log (train_log.csv keeps its columns; train_loss - train_nll
+    # = weight x penalty). kl = mean penalty R of the epoch's updates; den_min / clamp_frac = smallest raw
+    # attention denominator and share below the clamp; w_rms = frequencies' rms; entropy / peak =
+    # validation attention uniformity (1 = uniform), see ContextRegressor.pop_spectral_stats.
+    spec_path = os.path.join(out_dir, "spectral_log.csv")
+    _spec_cols = ("kl", "den_min", "clamp_frac", "w_rms")
+    if spectral:
+        model.set_spectral_tracking(True)
+        with open(spec_path, "w") as f:
+            f.write("epoch," + ",".join(f"train_{c}" for c in _spec_cols) + ","
+                    + ",".join(f"val_{c}" for c in _spec_cols[1:] + ("entropy", "peak")) + "\n")
+    if device.type == "cuda":
+        t.cuda.reset_peak_memory_stats(device)
+    t_start = time.time()
 
     # KL weight for the latent models, warmed up linearly from 0 to base_beta
     # over kl_warmup_epochs (0 disables the warmup).
@@ -1168,6 +1194,7 @@ def main(cfg: DictConfig):
         tr = run_epoch(model, conv, train_loader, device, beta, opt,
                        desc=f"ep{ep} train", y_mean=y_mean, y_std=y_std, env_table=env_table,
                        env_in_table=env_in_table)
+        st_tr = model.pop_spectral_stats() if spectral else {}
         if hasattr(val_collate, "reset_rng"):        # the same validation draws every epoch
             val_collate.reset_rng()
         va = run_epoch(model, conv, val_loader, device, beta, None,
@@ -1176,6 +1203,12 @@ def main(cfg: DictConfig):
         sched.step()
         dt = time.time() - t0
         lr_now = opt.param_groups[0]["lr"]
+        if spectral:
+            st_va = model.pop_spectral_stats()
+            with open(spec_path, "a") as f:
+                f.write(f"{ep}," + ",".join(f"{st_tr.get(c, float('nan')):.6g}" for c in _spec_cols) + ","
+                        + ",".join(f"{st_va.get(c, float('nan')):.6g}" for c in _spec_cols[1:] + ("entropy", "peak"))
+                        + "\n")
         if env_table is not None:
             print(f"[{model_name}] ep{ep} environment head: mean |c error| train {tr[5]:.2f} / "
                   f"val {va[5]:.2f} m/s; val mae {va[2]:.3f}", flush=True)
@@ -1260,6 +1293,10 @@ def main(cfg: DictConfig):
            os.path.join(out_dir, "last.pt"))
     print(f"[{model_name}] done. best val mae={best_val_mae:.4f} @ epoch {best_epoch} "
           f"(stopped at {ep}/{cfg.training.epochs}) -> {out_dir}/best.pt")
+    _peak = (f", peak GPU memory {t.cuda.max_memory_allocated(device) / 2 ** 30:.2f} GiB"
+             if device.type == "cuda" else "")
+    print(f"[{model_name}] budget: {ep} epochs x {len(train_loader)} updates = {ep * len(train_loader)} updates "
+          f"(batch {cfg.training.batch_size}), {(time.time() - t_start) / 60:.1f} min{_peak}")
 
     if use_wandb:
         wandb.finish()

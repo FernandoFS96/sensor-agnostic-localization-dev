@@ -96,6 +96,23 @@ B2 prior, ENV_INPUT_PRIOR, as scratch/context_diag/regressor_env.py), passed as 
 It is what a calibration context could supply at best through the environment, with
 the main model's own architecture and recipe.
 
+Context-attention kernel (spatial.ctx_kernel; opt-in 4 Dec 2026, notes/fska_pfn): softmax
+(the default, every earlier run: nn.MultiheadAttention in ContextAttention, same parameter names)
+or a spectral kernel, stationary_rff | fska | paired_offset (spectral_attn.SpectralContextAttention:
+learned Q, K, V and output maps, a positive random-Fourier-feature kernel whose frequencies a
+per-head RealNVP flow learns; spectral_* keys). Only the target-to-calibration blocks change
+(ctx_mode attn|both). The spectral blocks copy the Q, K, V initialization of the softmax blocks of
+the same seed and leave the global random state as those left it, so every other tensor's
+initialization, the data order and the context-dropout draws match the softmax run's. In labelled
+training forwards the loss adds spectral_kl_weight * R, R the blocks' mean log q - log p of their
+frequency draws (the spectral penalty); nll stays the Gaussian NLL. The trainer reads detached
+statistics through set_spectral_tracking / pop_spectral_stats.
+Two more kernels (opt-in 4 Dec 2026, notes/fska_pfn/selection_b2_results.md): fska_scaled (fska
+with the multiplier sqrt(m) before the ELU) and uniform (UniformContextAttention: the output map of
+the mean learned value over the valid keys, deployment token included; its value map copies the
+softmax block's value rows). set_attn_intervention rewrites the weights of trained blocks at
+evaluation (fix_uniform | all_uniform, see spectral_attn.intervene_weights).
+
 Same interface as the models in anp.py and pfn.py (forward signature and the
 5-tuple (mean, var, loss, kl, nll)). The front end is always the sensor-set
 one: model.spatial.encoder must be `set`, and the width is spatial.set_d_model
@@ -107,11 +124,15 @@ The output head is always float32 and evaluation is all float32: bfloat16 has
 1.5 m (0.1 m of mean error on B2).
 """
 
+import math
+
 import torch as t
 import torch.nn as nn
 import torch.nn.functional as F
 
 from .anp import gaussian_nll, reduce_nll, DEFAULT_VAR_FLOOR
+from .spectral_attn import (INTERVENTIONS, KERNELS, SPECTRAL_KERNELS, SpectralContextAttention,
+                            UniformContextAttention, intervene)
 
 
 # True-environment bound (spatial.env_input): the B2 environment prior, (low, high) per parameter.
@@ -158,9 +179,40 @@ class ContextAttention(nn.Module):
         self.attn = nn.MultiheadAttention(d, heads, batch_first=True)
         nn.init.zeros_(self.attn.out_proj.weight)
         nn.init.zeros_(self.attn.out_proj.bias)
+        self.weight_mode = None     # evaluation-only intervention (spectral_attn.intervene)
+        self.ref = None             # (n_ref, ref_valid): reference queries appended by the model (fix_uniform_pass)
+        self.token_const = None     # (H,) token weights (fix_uniform_const)
+        self.keep_weights = False   # diagnostics: keep the per-head weights (B, H, T, K) in self.last["weights"]
+        self.last = {}
+
+    def weights(self, q, keys, pad=None):
+        """Per-head softmax weights (B, H, T, K) and values (B, H, K, dh), recomputed from the module's
+        own projections (nn.MultiheadAttention without dropout)."""
+        a = self.attn
+        B, T, D = q.shape
+        H = a.num_heads
+        W, b = a.in_proj_weight, a.in_proj_bias
+        split = lambda x: x.reshape(B, x.size(1), H, D // H).transpose(1, 2)
+        Q = split(F.linear(self.norm(q), W[:D], b[:D]))
+        K = split(F.linear(keys, W[D:2 * D], b[D:2 * D]))
+        V = split(F.linear(keys, W[2 * D:], b[2 * D:]))
+        s = Q @ K.transpose(-1, -2) / math.sqrt(D // H)
+        if pad is not None:
+            s = s.masked_fill(pad[:, None, None, :], float("-inf"))
+        return s.softmax(-1), V
 
     def forward(self, q, keys, pad=None):               # pad (B, K): True = not a key
-        return self.attn(self.norm(q), keys, keys, key_padding_mask=pad, need_weights=False)[0]
+        if self.weight_mode is None:
+            out = self.attn(self.norm(q), keys, keys, key_padding_mask=pad, need_weights=False)[0]
+            if self.keep_weights:
+                self.last = {"weights": self.weights(q, keys, pad)[0].detach()}
+            return out
+        A, V = self.weights(q, keys, pad)
+        A = intervene(A, pad, self.weight_mode, self.ref, self.token_const)
+        if self.keep_weights:
+            self.last = {"weights": A.detach()}
+        B, T, D = q.shape
+        return self.attn.out_proj((A @ V).transpose(1, 2).reshape(B, T, D))
 
 
 class SetBody(nn.Module):
@@ -171,6 +223,8 @@ class SetBody(nn.Module):
     P points are B groups of P // B and, before each layer, every point's readout
     token attends to its group's keys through that layer's block (blocks maps
     the layer index, as a string, to its block; layers without one are plain).
+    A fourth element, a list, is passed to every block as sink= (spectral blocks
+    append their penalty to it).
     With layers=0 the body has no transformer layers of its own and forward is
     given another body's through `layers` (a shared encoder). pos_dim: per-sensor
     position features (2: the position; 4 in geometry mode: position and log
@@ -206,12 +260,13 @@ class SetBody(nn.Module):
             kpm = t.cat([t.zeros(P, 1, dtype=t.bool, device=tok.device), kpm], 1)
         if cross is None:
             return self.norm(layers(h, src_key_padding_mask=kpm)[:, 0])
-        blocks, keys, pad = cross
+        blocks, keys, pad = cross[:3]
+        kw = {"sink": cross[3]} if len(cross) > 3 else {}
         B = keys.size(0)
         for i, layer in enumerate(layers.layers):
             if str(i) in blocks:
                 q = h[:, 0].reshape(B, P // B, -1)
-                q = q + blocks[str(i)](q, keys, pad).to(q.dtype)
+                q = q + blocks[str(i)](q, keys, pad, **kw).to(q.dtype)
                 h = t.cat([q.reshape(P, 1, -1), h[:, 1:]], 1)
             h = layer(h, src_key_padding_mask=kpm)
         return self.norm(h[:, 0])
@@ -477,6 +532,30 @@ class ContextRegressor(nn.Module):
         if pool_layers == 0 and self.ctx_gate and self.ctx_mode != "attn":
             raise ValueError("spatial.ctx_pool_layers=0 needs spatial.ctx_mode=attn "
                              "(the summary is the context transformer's readout)")
+        # Context-attention kernel, see the module docstring (defaults = the configuration file's,
+        # also for checkpoints written before these keys existed).
+        self.ctx_kernel = str(get("ctx_kernel", "softmax")).lower()
+        if self.ctx_kernel not in KERNELS:
+            raise ValueError(f"spatial.ctx_kernel must be {'|'.join(KERNELS)}, got {self.ctx_kernel}")
+        self.spectral = self.ctx_kernel in SPECTRAL_KERNELS
+        if self.ctx_kernel != "softmax" and not (self.ctx_gate and self.ctx_mode in ("attn", "both")):
+            raise ValueError(f"spatial.ctx_kernel={self.ctx_kernel} replaces the context attention: it needs "
+                             "spatial.ctx_gate=true and spatial.ctx_mode=attn|both")
+        self.spectral_kl_weight = float(get("spectral_kl_weight", 0.001))
+        if self.spectral_kl_weight < 0:
+            raise ValueError(f"spatial.spectral_kl_weight must be >= 0, got {self.spectral_kl_weight}")
+        self.spectral_cfg = {
+            "kernel": self.ctx_kernel, "pairs": int(get("spectral_pairs", 32)),
+            "flow_depth": int(get("spectral_flow_depth", 3)), "flow_hidden": int(get("spectral_flow_hidden", 32)),
+            "rho": float(get("spectral_rho", 0.9)), "prior_components": int(get("spectral_prior_components", 10)),
+            "prior_trainable": bool(get("spectral_prior_trainable", True)),
+            "prior_floor": float(get("spectral_prior_floor", 0.01)),
+            "scale_bound": float(get("spectral_scale_bound", 2.0)),
+            "eval_seed": int(get("spectral_eval_seed", 173)), "phase": str(get("spectral_phase", "sqrt_d")).lower(),
+        } if self.spectral else None
+        self.spectral_track = False                     # set_spectral_tracking
+        self._attn_ref = False                          # set_attn_intervention(fix_uniform_pass): reference queries
+        self._spec_log = []
         # Unknown sensor positions, see the module docstring.
         self.ctx_geometry = bool(get("ctx_geometry", False))
         if self.ctx_geometry and not self.ctx_gate:
@@ -537,10 +616,111 @@ class ContextRegressor(nn.Module):
                 nn.init.zeros_(self.gate.bias)
             if self.ctx_mode in ("attn", "both"):
                 # Keyed by the 0-based layer index (the keys of the earlier ModuleList).
-                self.ctx_attn = nn.ModuleDict({str(i - 1): ContextAttention(d, heads) for i in attn_layers})
+                blocks = {str(i - 1): ContextAttention(d, heads) for i in attn_layers}
+                if self.spectral:
+                    # The softmax blocks above drew from the global generator as in a softmax run; the
+                    # spectral blocks copy their Q, K, V initialization and draw from their own generators.
+                    blocks = {k: self._spectral_block(d, heads, int(k), b) for k, b in blocks.items()}
+                elif self.ctx_kernel == "uniform":          # the same, with the value rows only
+                    blocks = {k: self._uniform_block(d, heads, b) for k, b in blocks.items()}
+                self.ctx_attn = nn.ModuleDict(blocks)
         self.head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 2 * output_dim))
         # Variance floor (see anp.set_var_floor), not saved in the state_dict.
         self.register_buffer("var_floor", t.tensor(DEFAULT_VAR_FLOOR), persistent=False)
+
+    def _spectral_block(self, d, heads, index, softmax_block):
+        """A SpectralContextAttention for layer key `index` with the Q, K, V initialization of
+        `softmax_block`; its own generators are seeded from the global seed (the training seed)."""
+        c = self.spectral_cfg
+        blk = SpectralContextAttention(
+            d, heads, c["kernel"], pairs=c["pairs"], flow_depth=c["flow_depth"], flow_hidden=c["flow_hidden"],
+            rho=c["rho"], prior_components=c["prior_components"], prior_trainable=c["prior_trainable"],
+            prior_floor=c["prior_floor"], scale_bound=c["scale_bound"], eval_seed=c["eval_seed"],
+            phase=c["phase"], index=index, init_seed=t.initial_seed())
+        blk.copy_projections(softmax_block)
+        return blk
+
+    @staticmethod
+    def _uniform_block(d, heads, softmax_block):
+        blk = UniformContextAttention(d, heads)
+        blk.copy_projections(softmax_block)
+        return blk
+
+    def set_attn_intervention(self, mode=None, layers=None, token_const=None):
+        """Evaluation-only rewrite of the context-attention weights (spectral_attn.intervene): mode
+        fix_uniform | all_uniform | fix_uniform_pass | fix_uniform_pass_rest | fix_uniform_passdiag |
+        fix_uniform_const | None (the
+        trained weights), in the blocks before the given target-encoder layers (counted from 1, as
+        spatial.ctx_attn_layers; None = every block). token_const (fix_uniform_const): {layer: H token
+        weights} for every selected layer. fix_uniform_pass makes forward append the calibration records
+        to the targets as reference queries (their outputs are dropped); fix_uniform_pass_rest appends
+        forward's ref_x instead (other records of the calibration pass). Values, output maps, residuals
+        and masks are unchanged."""
+        if mode is not None and mode not in INTERVENTIONS:
+            raise ValueError(f"attention intervention must be {'|'.join(INTERVENTIONS)} or None, got {mode!r}")
+        blocks = getattr(self, "ctx_attn", None)
+        if blocks is None:
+            raise ValueError("set_attn_intervention needs context-attention blocks (ctx_mode attn|both)")
+        have = sorted(int(k) + 1 for k in blocks)
+        layers = have if layers is None else sorted(int(x) for x in layers)
+        if not set(layers) <= set(have):
+            raise ValueError(f"no context-attention block before layer(s) {sorted(set(layers) - set(have))} (have {have})")
+        if mode == "fix_uniform_const":
+            if token_const is None or not set(layers) <= {int(x) for x in token_const}:
+                raise ValueError(f"fix_uniform_const needs token_const for layers {layers}")
+        for k, blk in blocks.items():
+            on = int(k) + 1 in layers
+            blk.weight_mode = mode if on else None
+            blk.ref = None
+            blk.token_const = None
+            if on and mode == "fix_uniform_const":
+                c = t.as_tensor({int(x): v for x, v in token_const.items()}[int(k) + 1], dtype=t.float32)
+                if c.numel() != getattr(blk, "H", None) and c.numel() != getattr(getattr(blk, "attn", None), "num_heads", None):
+                    raise ValueError(f"token_const for layer {int(k) + 1}: {c.numel()} values, one per head expected")
+                blk.token_const = c
+        self._attn_ref = {"fix_uniform_pass": "calib", "fix_uniform_pass_rest": "rest"}.get(mode, False)
+        return layers
+
+    @property
+    def attn_ref_source(self):
+        """Reference queries the current intervention needs: "calib" (the calibration records, appended by
+        forward), "rest" (ref_x, other records of the calibration pass, given by the caller) or None."""
+        return self._attn_ref or None
+
+    def set_spectral_tracking(self, on=True):
+        """Record detached statistics of the spectral blocks at every forward (the trainer turns this
+        on; read and reset with pop_spectral_stats). No effect with the softmax kernel."""
+        self.spectral_track = bool(on) and self.spectral
+        for b in (self.ctx_attn.values() if self.spectral else ()):
+            b.track = self.spectral_track
+        self._spec_log = []
+
+    def pop_spectral_stats(self):
+        """Statistics recorded since the last call: number of forwards n; kl, the mean spectral penalty R
+        of the labelled training forwards (NaN in eval mode); den_min, the smallest raw attention
+        denominator; clamp_frac, the mean fraction of denominators below the clamp; w_rms, the
+        frequencies' root mean square; eval mode only: entropy (normalized, 1 = uniform weights) and
+        peak (max weight x valid keys, 1 = uniform), averaged over the blocks. {} if none."""
+        if not self._spec_log:
+            return {}
+        a = t.stack(self._spec_log).float().cpu()
+        self._spec_log = []
+
+        def red(col, op):
+            v = a[:, col][~t.isnan(a[:, col])]
+            return float(op(v)) if v.numel() else float("nan")
+        return {"n": a.size(0), "kl": red(0, t.mean), "den_min": red(1, t.min), "clamp_frac": red(2, t.mean),
+                "w_rms": red(3, t.mean), "entropy": red(4, t.mean), "peak": red(5, t.mean)}
+
+    def _track_spectral(self, R):
+        blocks = list(self.ctx_attn.values())
+        last = lambda k: t.stack([b.last[k] for b in blocks])
+        nan = blocks[0].last["den_min"].new_tensor(float("nan"))
+        row = [nan if R is None else R.detach().float(), last("den_min").min(), last("clamped").mean(),
+               last("w_rms").mean()]
+        for k in ("entropy", "peak"):
+            row.append(t.stack([b.last.get(k, nan) for b in blocks]).mean())
+        self._spec_log.append(t.stack(row))
 
     def set_y_stats(self, y_mean=None, y_std=None):
         """Label normalization of the caller (geometry mode only)."""
@@ -638,7 +818,7 @@ class ContextRegressor(nn.Module):
     def forward(self, context_x, context_y, target_x, target_y=None,
                 beta: float = 1.0, predict_with_prior: bool = False,
                 sensor_pos=None, sensor_mask=None,
-                context_mask=None, target_mask=None, env=None, env_in=None):
+                context_mask=None, target_mask=None, env=None, env_in=None, ref_x=None):
         # beta and predict_with_prior keep the interface of the latent models
         # and have no effect. sensor_mask: optional bool (B, n_sensors), True for
         # present sensors, shared by the context and the targets. Geometry mode:
@@ -646,6 +826,22 @@ class ContextRegressor(nn.Module):
         # (B, 2), the deployments' true (s = 1500 / c, dz in meters), is optional
         # and only enters the environment head's auxiliary loss. env_in (B, E): the
         # true-environment bound's input (spatial.env_input), required for it, refused otherwise.
+        m_out = None
+        if self._attn_ref:                               # fix_uniform_pass: calibration records as reference queries
+            if self.training or target_y is not None:
+                raise ValueError("the fix_uniform_pass intervention is for unlabelled evaluation forwards only")
+            if self._attn_ref == "rest":                 # the caller's reference records (ref_x)
+                if ref_x is None or ref_x.size(1) == 0:
+                    raise ValueError("fix_uniform_pass_rest needs ref_x: other records of the calibration pass")
+                refs, ref_valid = ref_x, t.ones(ref_x.shape[:2], dtype=t.bool, device=ref_x.device)
+            else:                                        # the calibration records themselves
+                refs = context_x
+                ref_valid = (t.ones(context_x.shape[:2], dtype=t.bool, device=context_x.device)
+                             if context_mask is None else context_mask.to(t.bool))
+            m_out, n_ref = target_x.size(1), refs.size(1)
+            target_x = t.cat([target_x, refs.to(target_x.dtype)], 1)
+            for blk in self.ctx_attn.values():
+                blk.ref = (n_ref, ref_valid)
         B, m, _ = target_x.shape
         if bool(self.env_keys) != (env_in is not None):
             raise ValueError("env_in is the input of the true-environment bound (spatial.env_input): "
@@ -672,6 +868,8 @@ class ContextRegressor(nn.Module):
             pos = sensor_pos[..., :2]
             rel = (pos - pos.mean(1, keepdim=True)) / self.pos_scale          # (B, S, 2)
         R = rel.size(-1)
+        # Spectral penalties of the context-attention blocks (labelled training forwards only).
+        sink = [] if (self.spectral and self.training and target_y is not None) else None
         with t.autocast("cuda", dtype=t.bfloat16, enabled=bf16):
             cond = cross = None
             if self.ctx_gate:
@@ -679,7 +877,7 @@ class ContextRegressor(nn.Module):
                 if self.ctx_mode in ("summary", "both"):
                     cond = self.gate(c[:, 0])[:, None, :].expand(B, m, -1).reshape(B * m, -1)
                 if self.ctx_mode in ("attn", "both"):
-                    cross = (self.ctx_attn, c, pad)
+                    cross = (self.ctx_attn, c, pad) if sink is None else (self.ctx_attn, c, pad, sink)
             h = self.spatial_encoder(
                 self._tokens(target_x).reshape(B * m, S, self.tau),
                 rel[:, None].expand(B, m, S, R).reshape(B * m, S, R),
@@ -692,12 +890,21 @@ class ContextRegressor(nn.Module):
         if off is not None:                              # back to the caller's frame
             mean = t.cat([mean[..., :2] + off[:, None], mean[..., 2:]], -1)
 
+        spec = None
         if target_y is not None:
             nll = reduce_nll(gaussian_nll(mean, var, None, target_y), target_mask)
             loss = nll
+            if sink:
+                spec = t.stack(sink).mean()             # R: mean over the blocks (each over draws and heads)
+                if not bool(t.isfinite(spec)):
+                    raise FloatingPointError(f"spectral penalty is not finite: per block {[float(s) for s in sink]}")
+                if self.spectral_kl_weight > 0:
+                    loss = loss + self.spectral_kl_weight * spec
         else:
             nll = None
             loss = None
+        if self.spectral_track:
+            self._track_spectral(spec)
         if self.ctx_geometry and sensor_pos is not None:
             # Auxiliary loss: Gaussian NLL of the estimated positions (present sensors).
             tgt = (sensor_pos[..., :2] - self.y_mean[:2] - c_src[:, None] * self.y_std[:2]) / self.pos_scale
@@ -722,4 +929,6 @@ class ContextRegressor(nn.Module):
             self.last_env_err = (1500.0 / s_hat - 1500.0 / env[:, 0]).abs().mean().detach()   # m/s
             if loss is not None:
                 loss = loss + self.geo_env_weight * e_nll
+        if m_out is not None:                                # drop the reference queries
+            mean, var = mean[:, :m_out], var[:, :m_out]
         return mean, var, loss, None, nll                    # kl always None

@@ -13,6 +13,7 @@
 !/splits/
 !/scratch/
 !/notes/
+!/tests/
 
 # data/: generation, processing and inspection code only
 /data/*
