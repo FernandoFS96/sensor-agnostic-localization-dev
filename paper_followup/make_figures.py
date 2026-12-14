@@ -39,7 +39,7 @@ def bars(ax, groups, series, colors, labels):
 # Front-end factorial in notes/followup_status.md §3.3 and 25 November Fourier checks.
 fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.8), width_ratios=[.88, 1.25], layout="constrained")
 bars(axes[0], ["B1", "B2"], [[18.57, 19.23], [1.83, 1.30]], [GRAY, BLUE],
-     ["Previous PFN", "Final model"])
+     ["Earlier PFN", "Refined PFN"])
 bars(axes[1], ["Legacy", "Intermediate", "Refined"], [[23.16, 12.75, 3.92], [13.28, 7.78, 3.01]],
      [GRAY, GREEN], ["Original frame", "Centroid frame"])
 for ax, title in zip(axes, ["(a) Complete localizers", "(b) B1, no calibration context"]):
@@ -52,7 +52,7 @@ save(fig, "front_end")
 fig, ax = plt.subplots(figsize=(6.5, 2.6), layout="constrained")
 bars(ax, ["B1\nfixed environment", "B2\nfixed layout", "B1+B2\nboth vary"],
      [[1.85, 3.82, 6.14], [1.83, 1.54, 2.59], [np.nan, 1.31, 2.50]],
-     [GRAY, BLUE, GREEN], ["Without context", "10 calibration fixes", "True environment"])
+     [GRAY, BLUE, GREEN], ["No-context regressor", "PFN, 10 fixes", "True environment"])
 ax.set_ylim(0, 7)
 ax.legend(loc="upper left", frameon=False, ncol=2, fontsize=8)
 save(fig, "context")
@@ -115,3 +115,34 @@ ax.set(xlabel="Along the calibration track (m)", ylabel="Cross-track (m)", aspec
 ax.legend(loc="upper left", ncol=2, frameon=False, fontsize=7)
 ax.margins(x=.09, y=.14)
 save(fig, "reflection")
+
+# Appendix D uses the same donor, target and calibration-axis frame as the receiver example.
+with np.load(OUT / "source_track_data.npz") as case:
+    assert (int(case["deployment"]), int(case["donor_id"]), int(case["target_id"])) == (gid, donor, 5)
+    np.testing.assert_allclose((case["calibration"] - origin) @ frame.T, track, atol=1e-4)
+    target = (case["truth"] - origin) @ frame.T
+    estimates = [(case[key] - origin) @ frame.T for key in ("single", "two", "ls")]
+
+fig, axes = plt.subplots(3, 1, figsize=(6.1, 6.35), sharex=True, sharey=True)
+fig.subplots_adjust(left=.16, right=.97, top=.94, bottom=.13, hspace=.30)
+titles = ["(a) Single-candidate PFN", "(b) Two-candidate PFN", "(c) Peak-range LS"]
+for ax, title, predicted in zip(axes, titles, estimates):
+    ax.plot(*track.T, ls="--", marker=".", lw=.9, ms=2.2, color=GRAY, label="Calibration fixes")
+    ax.plot(*target.T, color="#242B33", lw=1.6, label="True source track")
+    # Selected correspondences help show displacement along a curved track.
+    for j in range(0, len(target), 5):
+        ax.plot([target[j, 0], predicted[j, 0]], [target[j, 1], predicted[j, 1]],
+                color=ORANGE, lw=.65, alpha=.5, zorder=1)
+    ax.scatter(*predicted.T, color=ORANGE, s=12, edgecolors="white", linewidths=.24,
+               label="Estimated positions", zorder=3)
+    mae = np.linalg.norm(predicted - target, axis=1).mean()
+    ax.set_title(title, fontsize=9, loc="left")
+    ax.set_title(f"Transit MAE  {mae:.1f} m", fontsize=8, loc="right", color="#45515C")
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_yticks([-200, -100, 0])
+    ax.grid(alpha=.14)
+axes[-1].set_xlabel("Along the calibration track (m)")
+axes[1].set_ylabel("Cross-track (m)")
+handles, labels = axes[-1].get_legend_handles_labels()
+fig.legend(handles, labels, loc="lower center", ncol=3, frameon=False, fontsize=8)
+save(fig, "source_track")
