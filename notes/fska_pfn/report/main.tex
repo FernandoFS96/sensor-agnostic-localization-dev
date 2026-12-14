@@ -1,0 +1,503 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,array,tabularx,makecell,multirow}
+\usepackage{graphicx}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,backgrounds}
+\usepackage[round,sort&compress]{natbib}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf,width=0.97\textwidth}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=3pt}
+\usepackage{microtype}
+\usepackage[colorlinks=true,linkcolor=MidnightBlue,citecolor=MidnightBlue,urlcolor=MidnightBlue]{hyperref}
+\usepackage[nameinlink,capitalise]{cleveref}
+\usepackage{float}
+
+\input{generated/values.tex}
+\newcommand{\maeh}{\mathrm{MAE}_h}
+\newcommand{\arm}[1]{\texttt{#1}}
+\newcommand{\dep}{\mathrm{dep}}
+\newcommand{\inputtable}[1]{\input{tables/#1.tex}}
+\renewcommand{\arraystretch}{1.08}
+\setlength{\emergencystretch}{3em}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\title{Flow-based spectral kernel attention in an acoustic prior-data fitted network:\\
+what transferred, and what the transfer revealed about calibration}
+\author{Sensor-agnostic underwater localization project\\[2pt]\normalsize Internal research report}
+\date{9 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}\noindent
+Flow-based spectral kernel attention (FSKA) replaces the softmax similarity of a transformer with a positive random-feature kernel whose paired spectral frequencies are drawn from a learned normalizing flow \citep{yang2026fska}. We integrated it into the four target-to-calibration cross-attention blocks of a prior-data fitted network (PFN) that localizes an acoustic source from ten surveyed hydrophones after observing ten labelled points of a calibration pass. All model comparisons used validation deployments of the simulated tone B2 benchmark. The spectral mechanism was integrated successfully, passed 55 correctness tests, trained stably and was competitive: in a single-seed, 40\,000-update comparison of six matched arms, every arm was within $0.06$~m of the budget-matched softmax at nominal calibration ($3.08$~m), and no arm was resolved as better than softmax under a $\pm1$~m depth drift of the calibration pass. No localization or drift advantage over softmax was established. The FSKA attention weights were nearly uniform in our implementation, and a uniform-averaging control matched the attention arms within $0.06$~m. Evaluation-time interventions on the three archived 320\,000-update softmax checkpoints then showed how the trained PFN uses a calibration pass. At ten fixes, replacing each head's weights over the fixes by a uniform average cost $0.06$~m when each target kept its own weight on the learned deployment token. Relative to that, replacing the token weight by its mean over the evaluated targets of the pass (a target-mean diagnostic, not deployable) cost $0.23$~m; transferring a per-pass estimate from the donor track cost a further $0.50$~m; and a per-head constant cost $1.34$~m in total. These are costs of fixed rules in frozen checkpoints, not limits on what a separately trained gate could achieve. The target dependence was concentrated in the second cross-attention block. We therefore retain softmax and close the spectral pilot; a separately trained full-budget gated-average model remains an open question.
+\end{abstract}
+
+\tableofcontents
+\clearpage
+
+\section{Questions and scope}
+\label{sec:intro}
+Our acoustic localizer is a prior-data fitted network \citep{muller2022pfn,garnelo2018cnp}. It is trained across many simulated deployments, and at deployment it conditions on a short labelled \emph{calibration pass}: the array observations and known source positions at the first ten points of one transit. It then predicts a Gaussian distribution of the source position at every point of a different, unlabelled target transit \citep{followup}. Calibration enters through cross-attention from each target to the calibration fixes. Flow-based spectral kernel attention \citep{yang2026fska} proposes a learned, potentially nonstationary similarity for exactly this kind of aggregation. This report is organized around three questions.
+\begin{enumerate}[label=\textbf{Q\arabic*.}]
+\item What did the original FSKA authors propose and demonstrate? (\cref{sec:fska})
+\item Which of those findings transferred to our PFN? (\cref{sec:integration,sec:experiments,sec:comparison})
+\item What did the transfer experiment reveal about how the PFN uses a calibration pass? (\cref{sec:interventions,sec:token,sec:mechanism})
+\end{enumerate}
+
+\paragraph{Answers in brief.}
+(Q1) The authors derive a random-feature map for a nonstationary kernel from paired frequencies, learn the frequency distribution with a RealNVP flow under a Gaussian-mixture spectral regularizer, make the features positive with ELU\,+\,1 for stable normalization, and remove the learned query--key projections while fixing orthogonal value projections. They report competitive or improved text-classification accuracy, about 40--47\% fewer projection-related trainable parameters than most baseline attention modules, linear-attention memory growth, and the best error on a toy nonstationary regression. They also state that their unbiasedness result applies only before ELU\,+\,1 and that the positive transform can compress similarity contrast.
+(Q2) Stable training with positive features and competitive accuracy transferred. No accuracy, uncertainty or drift advantage over softmax was established at our budget. The parameter-efficiency, long-sequence and learned-versus-fixed spectrum claims were not tested by our design, which retained learned projections, has at most 41 keys and learned the frequency distribution in every spectral arm. The similarity compression appeared strongly in our implementation: FSKA's weights over the fixes were nearly uniform.
+(Q3) Uniform averaging of the fix values costs little, provided each target keeps its trained weight on the learned deployment token. The balance between that token and the pass summary carries most of what the network takes from the weights, and its per-target variation is concentrated in block~2.
+
+\paragraph{Scope.}
+All scientific comparisons used the simulated tone~B2 benchmark (\cref{sec:task}), ten calibration fixes and the 400 validation deployments; the historical reproduction check (\cref{sec:validation}) used the original pooled validation-plus-test split. The trained spectral arms are single-seed, 40\,000-update fits (one eighth of the final 320\,000-update recipe). The full-budget evidence comes from evaluation-time interventions on frozen softmax checkpoints, not from newly trained architectures.
+
+\paragraph{Terminology.}
+In FSKA, \emph{spectral} refers to frequency vectors over the coordinates of token embeddings, the variables of Bochner's theorem. The acoustic quantities are different: the simulator constructs each receiver's channel transfer function on a 201-point grid between 10 and 20~kHz, but the network receives the resulting noisy 201-sample received-tone record (\cref{sec:task}). The received-tone record enters the receiver encoder. FSKA applies its Fourier features to the resulting token embeddings.
+
+\section{FSKA as originally presented}
+\label{sec:fska}
+This section follows \citet{yang2026fska}; equation and table numbers in parentheses refer to that paper.
+
+\subsection{Attention as a kernel smoother}
+For a query $q_i$, keys $k_j$ and values $v_j$, attention with a nonnegative kernel $\kappa$ outputs $\sum_j \kappa(q_i,k_j)v_j/\sum_{j'}\kappa(q_i,k_{j'})$ (Eq.~3); $\kappa(q,k)=\exp(qk^\top/\sqrt{d_k})$ gives softmax attention \citep{tsai2019dissection}. If $\kappa(q,k)\approx\phi(q)^\top\phi(k)$ for a finite feature map $\phi$, the sums over keys can be contracted once and reused for every query, giving cost linear in sequence length \citep{katharopoulos2020transformers}. Random Fourier features approximate a \emph{stationary} kernel $\kappa(x-y)$ with frequencies drawn from its spectral density \citep{rahimi2007random}; Performer-style attention fixes that density in advance \citep{choromanski2021performer}.
+
+\subsection{Paired frequencies and nonstationarity}
+FSKA builds on a bivariate (``universal'') Bochner theorem that represents a general continuous kernel through a spectral measure over pairs $(\omega_1,\omega_2)$ (Theorem~3.1, citing \citealp{yang2025gplvm}). For $m$ independent pairs, Theorem~3.2 gives the signed feature map
+\begin{equation}
+\phi(x)=\frac{1}{2\sqrt{m}}\begin{bmatrix}\cos(x\omega_1^{(1:m)\top})+\cos(x\omega_2^{(1:m)\top})\\[2pt]
+\sin(x\omega_1^{(1:m)\top})+\sin(x\omega_2^{(1:m)\top})\end{bmatrix}\in\mathbb{R}^{2m},
+\label{eq:phi}
+\end{equation}
+written here with $m$ pairs; the paper writes $M=2m$ features and the prefactor $\sqrt{1/(2M)}=1/(2\sqrt m)$ (Eq.~7). Expanding $\phi(x)^\top\phi(y)$ gives four cosine terms per pair. Two, $\cos(x\omega_1^\top-y\omega_1^\top)$ and $\cos(x\omega_2^\top-y\omega_2^\top)$, depend only on $x-y$. The cross terms $\cos(x\omega_1^\top-y\omega_2^\top)$ and $\cos(x\omega_2^\top-y\omega_1^\top)$ do not when $\omega_1\neq\omega_2$, so the induced similarity can depend on where $x$ and $y$ lie, not only on their difference. That is the sense in which the kernel is nonstationary. The signed inner product is an unbiased estimator of the kernel (Theorem~3.2, Appendix~A.1).
+
+\subsection{Flow-based spectral density and regularizer}
+A normalizing flow maps $z\sim\mathcal N(0,I_{2d})$ to a frequency pair $(\omega_1,\omega_2)=F_\theta(z)$ through RealNVP coupling layers \citep{dinh2017realnvp}, whose tractable Jacobian gives the density $p_\theta(\omega_1,\omega_2)$ (Eqs.~11--13). Because this density is explicit, the authors regularize it towards a bivariate Gaussian-mixture spectral prior, $\mathcal L_\mathrm{spec}=\mathrm{KL}(p_\theta\,\|\,p_\mathrm{NGSM})$, estimated by Monte Carlo (Eq.~14) and weighted by $\lambda_\mathrm{spec}=10^{-3}$ (Appendix~B.6). They contrast this with Gaussian-mixture spectra, which become costly with many components, and with implicit neural spectra, which lack a density for regularization (\S3.2, Fig.~1).
+
+\subsection{Positive features and what they change}
+Signed features can make the denominator $\phi(q_i)^\top\sum_j\phi(k_j)$ small or negative with finitely many features. FSKA therefore uses $\tilde\phi(x)=g(\phi(x))$ with $g(u)=\mathrm{ELU}(u)+1$, which is positive elementwise (Eq.~10). The authors are explicit that Theorem~3.2 applies only to the signed features: it does not establish that the transformed affinity $\tilde k_\theta(x,y)=\tilde\phi(x)^\top\tilde\phi(y)$ estimates the same kernel, nor that the normalized attention weights are unbiased (\S3.1 and Appendix~B.1.1). Their Appendix~B.1.2 (Table~4) compares cosine-normalized signed and positive Gram matrices on synthetic segmented tokens: the correlation of off-diagonal entries rises from 0.921 to 0.994 as the number of pairs grows from 16 to 512, while the mean absolute discrepancy stays near 0.8. They conclude that the positive transform ``introduces a positive baseline and can compress similarity contrast''.
+
+One consequence follows directly from the printed equations. Each coordinate of \cref{eq:phi} is bounded by $1/\sqrt m$ in magnitude, so every coordinate of $\tilde\phi$ lies in $[e^{-1/\sqrt m},\,1+1/\sqrt m]$, and for any query the affinities of two keys differ by at most the factor $(1+1/\sqrt m)\,e^{1/\sqrt m}$: 1.40 at $m=32$ and 1.32 at the paper's MNIST default of $M=96$ features ($m=48$). We did not inspect whether the authors' released code applies exactly this normalization before ELU\,+\,1 at their reported scales, so we do not attribute any particular degree of uniformity to their models; \cref{sec:pilot} reports what we measured in ours.
+
+\subsection{Simplifying the projections}
+Under a uniform-density assumption on the kernel family, a similarity of projected inputs $k(xW_Q,yW_K)$ can be approximated by a kernel on the raw inputs (Theorem~3.3; the paper notes that a finite implementation need not satisfy the assumption). FSKA therefore removes the query and key projections and computes attention directly on token embeddings (Eq.~17). It keeps a value projection, but a fixed one: each head has a non-trainable value matrix, mutually orthogonal across heads, so that heads aggregate in complementary subspaces while their learned kernels supply the routing (Eqs.~18--22).
+
+\subsection{Reported evidence}
+\Cref{tab:paper} lists the results we rely on. The text-classification gains are the headline; the efficiency claims concern projection parameters and memory at long sequence length; the toy regression is the paper's closest example of a regression task with position-dependent structure.
+
+\begin{table}[tbp]\centering\small
+\caption{Results reported by \citet{yang2026fska} that this report refers to. Accuracies and F1 are in percent except where given as fractions. ``Runs'' are independent training runs as stated in the paper.}
+\label{tab:paper}
+\begin{tabularx}{\textwidth}{@{}L{3.6cm}YL{2.9cm}@{}}\toprule
+Experiment & Reported result & Source in the paper\\\midrule
+MNIST architecture ablation & FSKA 0.8722 accuracy vs Transformer 0.8556 and IKAN 0.8656; removing Q/K/V from the Transformer gives 0.5267; FSKA with signed (direct) RFF instead of positive features 0.3956; making V learnable 0.8725. & \S4.1, Table~1\\
+Sentence classification (6 datasets, 5 runs) & Strongest or highly competitive macro-F1; Transformer $\to$ FSKA: SST-2 76.07 $\to$ 78.74, SST-5 35.11 $\to$ 38.16. & \S4.2, Table~2; accuracy in Table~6\\
+Full-document classification (4 datasets, 3 runs) & Highest mean macro-F1 on all four (margins 1.77, 1.13, 0.39, 1.57 points); the authors note that mean differences alone do not establish significance. & \S4.3, Table~3\\
+Parameter efficiency & About 40--47\% fewer projection-related trainable parameters than most baseline attention modules, from removing Q/K and fixing V. & Abstract; \S4.4, Fig.~2a\\
+Memory scaling (LRA-style synthetic) & Training memory below 10\,K MB at length 4\,096, versus about 80--120\,K MB for quadratic attention. & \S4.4, Fig.~2b; App.~B.5\\
+Toy nonstationary regression (1-D, 500 points, fixed split) & Test MSE 0.0334 (FSKA), 0.0338 (IKAN-direct), 0.1219 (Transformer). & App.~B.2, Fig.~4\\
+Learned vs fixed bivariate spectrum & BBC News 90.76 vs 64.20 accuracy; 20NG 30.24 vs 21.80. & App.~B.7.1, Table~8\\
+Q/K removal at finite capacity (20NG) & Signed accuracy gaps of at most 0.90 points across feature counts and flow depths. & App.~B.7.2, Table~9\\
+Spectral regularization weight (20NG) & $\lambda=0$: 27.42 accuracy; default $10^{-3}$: 30.24. & App.~B.7.3, Table~10\\
+ELU\,+\,1 similarity gap & Correlation 0.921--0.994, absolute discrepancy $\approx0.8$ for 16--512 pairs. & App.~B.1.2, Table~4\\\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{What we integrated}
+\label{sec:integration}
+\subsection{The localization task}
+\label{sec:task}
+A tone B2 \emph{deployment} is one surveyed array of ten hydrophones, whose layout is pinned across the benchmark, in one propagation environment drawn from a prior (water depth 30--120~m, receiver height, water and bottom sound speeds, spreading exponent) and simulated with multipath and random channel variation \citep{followup,qarabaqi2013channel}. A \emph{transit} is a source track sampled at 50 positions. At each position the simulator constructs each receiver's channel transfer function on a 201-point frequency grid between 10 and 20~kHz, with path delays referenced to that receiver's direct arrival, converts it to an impulse response by an inverse FFT, filters the transmitted sinusoid through that response and adds noise (10~dB signal-to-noise ratio in the nominal setting). The PFN receives the resulting noisy 201-sample received-tone record for each receiver, not frequency-response bins. A deployment has six transits. The \emph{calibration pass} is the first $n=10$ points of one transit, the \emph{donor}, with their horizontal source positions (the \emph{fixes}). The \emph{target transit} is a different transit of the same deployment under the same channel option; its 50 points carry no positions. For each target point the PFN outputs a Gaussian mean and diagonal variance of the source position; we score the horizontal components. The split has 3\,200 training, 400 validation and 400 test deployments \citep{shortcut,followup}.
+
+\subsection{The PFN and its calibration attention}
+The model (\cref{fig:arch}) encodes each array observation as one token per receiver: a two-layer perceptron of the standardized record and the receiver's centroid-relative position. A learned readout token joins them, and six shared self-attention layers (width $d=192$, eight heads, feed-forward multiplier two) act across receivers \citep{lee2019settransformer}. Calibration points pass through the same layers, with the centred fix position as an extra input, and each yields one \emph{fix token}. The key set is $K=1+n$ tokens: a learned \emph{deployment token} $c_0$, which is a constant vector before layer normalization because the context pooling layers are disabled, followed by the $n$ fix tokens. The deployment token is always a valid key, so the context is never empty; with $n=0$ it is the only key.
+
+Before receiver layers 1, 2, 5 and 6 the target readout queries the key set through a pre-normalized cross-attention block whose output projection starts at zero, and the result is added to the readout. Before layer 1 the readout has not yet seen any receiver token of the target, so the query of block~1 is the learned readout itself: it is the same for every target point and every deployment, and block~1's weights can depend only on the keys. Blocks 2, 5 and 6 query with readouts that have attended to the target's receivers and can weight the fixes differently for different targets. The final readout passes through a small head that outputs the mean and variance. Training minimizes the Gaussian negative log likelihood of exact target positions across simulated deployments.
+
+\begin{figure}[tbp]\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[x=1cm,y=1cm,font=\footnotesize,align=center,
+  box/.style={draw=black!55,rounded corners=2pt,inner sep=3pt,fill=white},
+  enc/.style={box,fill=black!4},
+  xb/.style={box,draw=BrickRed,line width=0.9pt,fill=BrickRed!7,minimum width=3.4cm,minimum height=0.55cm},
+  lay/.style={box,fill=MidnightBlue!6,draw=MidnightBlue!60,minimum width=3.4cm,minimum height=0.48cm},
+  arr/.style={-{Stealth[length=4pt]},semithick,draw=black!70},
+  kv/.style={-{Stealth[length=4pt]},semithick,draw=BrickRed!80,dashed}]
+% target column
+\node[enc,minimum width=3.6cm] (trec) at (8.2,8.6) {Target point $t$ (unlabelled):\\10 receiver records + positions};
+\node[enc,minimum width=3.6cm] (ttok) at (8.2,7.45) {10 receiver tokens\\+ target readout token};
+\node[xb] (x1) at (8.2,6.45) {cross-attention block 1};
+\node[lay] (l1) at (8.2,5.75) {receiver layer 1};
+\node[xb] (x2) at (8.2,5.05) {cross-attention block 2};
+\node[lay] (l2) at (8.2,4.35) {receiver layer 2};
+\node[lay] (l34) at (8.2,3.7) {receiver layers 3--4};
+\node[xb] (x5) at (8.2,3.0) {cross-attention block 5};
+\node[lay] (l5) at (8.2,2.3) {receiver layer 5};
+\node[xb] (x6) at (8.2,1.6) {cross-attention block 6};
+\node[lay] (l6) at (8.2,0.9) {receiver layer 6};
+\node[enc,minimum width=3.6cm] (out) at (8.2,-0.15) {readout $\to$ head:\\mean and variance of $y_t$};
+\foreach \a/\b in {trec/ttok,ttok/x1,x1/l1,l1/x2,x2/l2,l2/l34,l34/x5,x5/l5,l5/x6,x6/l6,l6/out} \draw[arr] (\a)--(\b);
+% context column: the deployment token is created independently and prepended to the encoded fixes
+\node[enc,minimum width=4.1cm] (crec) at (2.3,8.6) {Calibration pass (labelled):\\$n=10$ fixes, records + positions};
+\node[enc,minimum width=4.1cm] (cenc) at (2.3,7.2) {same receiver encoder\\(shared six layers, own readouts)};
+\node[enc,minimum width=2.3cm] (ctok) at (3.55,5.75) {fix tokens\\$c_1,\dots,c_n$};
+\node[enc,minimum width=2.9cm,fill=Goldenrod!18] (dtok) at (-0.35,5.75) {deployment token $c_0$\\(learned constant, not\\computed from the pass)};
+\node[enc,minimum width=5.0cm] (keys) at (1.6,4.15) {context sequence $[c_0;\,c_1,\dots,c_n]$\\LayerNorm $\to$ keys and values, $K=1+n$};
+\draw[arr] (crec)--(cenc); \draw[arr] (cenc.south -| ctok) -- (ctok);
+\draw[arr] (ctok.south) -- (ctok.south |- keys.north); \draw[arr] (dtok.south) -- (dtok.south |- keys.north);
+\foreach \x in {x1,x2,x5,x6} \draw[kv] (keys.east) -- (\x.west);
+% annotations
+\node[anchor=west,font=\scriptsize,align=left] at (10.05,6.45) {query = the learned readout,\\identical for every target};
+\node[anchor=west,font=\scriptsize,align=left] at (10.2,3.3) {queries depend on the\\target's receiver records};
+\node[anchor=west,font=\scriptsize,align=left,text=BrickRed!90!black] at (10.05,0.55) {red blocks: kernel substituted\\(softmax $\to$ spectral or uniform);\\receiver layers unchanged};
+\draw[thick,draw=black!30] (10.0,5.2) -- (10.0,1.4);
+\end{tikzpicture}}
+\caption{Where the kernel was substituted. Information flows downwards. Left: the labelled calibration pass is encoded by the same receiver layers as the targets, giving one token per fix. A learned deployment token, a constant that is not computed from the pass, is prepended to the fix tokens to form the context sequence. Right: for each target point, a readout token passes through six receiver self-attention layers and queries the key set (dashed) in the four cross-attention blocks (red) before layers 1, 2, 5 and 6. Only those blocks were changed. The query of block~1 is the learned readout itself, so its attention weights are identical for every target point of a pass.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{From the paper's self-attention to our cross-attention}
+FSKA is presented for self-attention over one sequence of up to thousands of tokens, with queries and keys drawn from the same embeddings. Our blocks are cross-attention between two streams: 50 unlabelled target readouts per transit query $1+n\le41$ keys that summarize labelled fixes. We changed only these four blocks; the receiver self-attention is untouched. \Cref{tab:design} summarizes the adaptation; Appendix~\ref{app:impl} gives the remaining details.
+
+\begin{table}[tbp]\centering\small
+\caption{The spectral blocks as implemented, with the corresponding choice in the paper. Code: \nolinkurl{src/models/spectral_attn.py} and \nolinkurl{src/models/ctxreg.py}.}
+\label{tab:design}
+\begin{tabularx}{\textwidth}{@{}L{3.1cm}YL{4.1cm}@{}}\toprule
+Element & Our implementation & Paper\\\midrule
+Placement & Target-to-calibration cross-attention before receiver layers 1, 2, 5, 6; 8 heads of width $d_h=24$. & Self-attention in every layer.\\
+Projections & Learned Q, K, V and output projections retained; spectral blocks copy the softmax block's Q/K/V initialization for the same seed. & Q/K removed; fixed orthogonal V.\\
+Phase & $u=x\cdot\omega/\sqrt{d_h}$ in radians, no clipping, on the projected head vectors. & $x\omega^\top$ (Eq.~7); our design notes record that the pinned reference code uses a $2\pi$ factor with clipping.\\
+Frequencies & $m=32$ pairs per head ($2m=64$ features); per-head RealNVP flow, 3 coupling layers, 32 tanh hidden units, zero-initialized outputs, log-scale bounded by $2\tanh(\cdot/2)$. & RealNVP; MNIST default $M=96$ features, flow depth 5.\\
+Feature map (\arm{fska}) & $\mathrm{ELU}(f)+1$, $f$ as in \cref{eq:phi}. & ELU\,+\,1 of Eq.~7.\\
+Regularizer & Per-head 10-component diagonal Gaussian mixture, trainable, s.d.\ floor 0.01; $R=$ mean over draws, heads, blocks of $\log q-\log p$; loss $=$ NLL $+\,10^{-3}R$. & KL to a bivariate Gaussian mixture, $\lambda=10^{-3}$.\\
+Draws & Training: fresh base noise per forward pass from block-specific generators; evaluation: a stored draw (seed 173) passed through the current flow. & Evaluation-time draws not described.\\
+Masking & Applied after the feature map; key 0 always valid; denominator clamped at $10^{-6}$ (never reached). & Attention mask on padding.\\\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{The arms.} Beyond \arm{softmax} and \arm{fska}, four arms isolate parts of the construction. \arm{stationary\_rff} uses one frequency per pair, $h(x)=[\cos u_w,\sin u_w]/\sqrt m$, and the affinity $1+\rho\,h(q)^\top h(k)$ with $\rho=0.9$: a positive, shift-invariant kernel on the projected vectors. \arm{paired\_offset} keeps FSKA's paired features but uses the stationary arm's positivity rule, $1+\rho f(q)^\top f(k)$; against \arm{stationary\_rff} it isolates pairing, and against \arm{fska} it isolates the ELU\,+\,1 transform. \arm{fska\_scaled} applies the multiplier $\sqrt m$ before the ELU, $\mathrm{ELU}(\sqrt m f)+1$, which raises the attainable affinity ratio from 1.40 to $2e\approx5.4$; it is a fixed-scale PFN adaptation, not part of the paper. \arm{uniform} averages the learned values of all valid keys, the deployment token included, and passes the mean through the output projection: it has no queries or keys and gives every target of a deployment the same update.
+
+\paragraph{Which efficiency claims this design can test.} None of the paper's efficiency claims is tested here. The memory advantage of linear attention matters only for long sequences, whereas our blocks see at most 41 keys and 50 queries. The parameter saving comes from removing Q/K and fixing V, which we did not do; our spectral blocks instead \emph{add} 0.64~M parameters (flows 0.605~M, mixtures 0.031~M): the four attention blocks grow from 0.594~M to 1.231~M, and the whole PFN from 2.57~M to 3.21~M (+25\%). The two percentages have different denominators: the paper's 40--47\% concerns projection-related parameters of attention modules, ours the whole localizer with learned Q/K/V retained. Wall-clock latency was not measured on an idle machine (Appendix~\ref{app:budget}).
+
+\section{The experimental sequence}
+\label{sec:experiments}
+\subsection{Common protocol}
+\label{sec:protocol}
+Every model comparison uses the 400 validation deployments. For each deployment the evaluator scores its six transits as targets, each with a donor drawn from the other transits of the deployment under the same channel option, and repeats the donor draw three times. One model and condition therefore gives 7\,200 transit evaluations, 360\,000 position predictions, all paired across models because every model of an invocation sees the same targets, donors and windows; the pairing was verified before every comparison. The calibration window is the donor's first ten points. Conditions:
+\begin{itemize}
+\item \textbf{nominal}: donor and target from the same environment;
+\item \textbf{d0}: the donor transit regenerated through the drift pipeline with zero change, a control for the regeneration itself;
+\item \textbf{h1}: the donor regenerated with the water depth changed by $\pm1$~m, layout and source path unchanged, target unchanged: a stale calibration pass;
+\item \textbf{empty}: no fixes, only the deployment token;
+\item \textbf{foreign}: donor from another deployment (first pilot only).
+\end{itemize}
+$\maeh$ is the horizontal Euclidean error averaged over a transit's 50 points; NLL$_h$ is the joint horizontal Gaussian negative log likelihood in physical units; coverage is the fraction of points inside the nominal 90\% ellipse; area is the mean area of that ellipse. Differences are averaged per deployment, and intervals are percentile 95\% intervals from 2\,000 deployment resamples with indices shared across models and conditions \citep{efron1993bootstrap}. These intervals describe deployment variation for the fitted models; they do not estimate training-seed variability, and an interval spanning zero does not establish equivalence.
+
+All trained arms used the archived B2 recipe \citep{followup}: batches of 48 transits, random calibration windows of 2--40 fixes, horizontal label noise with s.d.\ drawn from 0--5~m, rotation and reflection augmentation, receiver dropout 0.3 (at least three kept), whole-context dropout 0.1, AdamW \citep{loshchilov2019adamw} with weight decay $10^{-4}$, gradient clipping at 1, learning rate $3\times10^{-4}$, ten warm-up epochs, cosine decay. The only schedule change was 100 epochs of 400 updates, \textbf{40\,000 updates}, instead of 800 epochs (320\,000). Each arm received one setting and training seed~0; the checkpoint with the lowest trainer validation MAE was kept.
+
+\subsection{Engineering validation}
+\label{sec:validation}
+\paragraph{Baseline reproduction.} Before any change, the unmodified evaluator scored the archived seed-0 softmax (320k) on the historical pooled validation-plus-test set (800 deployments, 4\,800 transits, one donor draw): $\maeh=\ArcMAE$~m and coverage of the 50/90/95\% ellipses \ArcCovFifty/\ArcCovNinety/\ArcCovNinetyFive, matching the historical log. After all code changes the same command gave identical results and bit-identical per-transit errors. This pooled check is separate from the validation-only comparisons below.
+
+\paragraph{Tests.} The 55 tests cover the feature maps, the flow and prior, dense versus factorized aggregation, model integration (masks, permutations, target independence, frequency draws, reload), data and checkpoint loading, the interventions, and the uniform and scaled arms; \cref{tab:tests} in Appendix~\ref{app:tests} lists them by category. The suites were run at the end of each stage: 34 tests passed after the first stage (30 unit, 4 integration), 49 after the second and 55 after the third. While preparing this report we re-ran all three files and all 55 tests passed (30 + 4 + 21), with no skips on the CUDA machine. The archived checkpoint loads strictly and reproduces the head-of-repository code bit for bit; the pilot checkpoints reproduce their saved per-transit results.
+
+\paragraph{Evaluator.} The evaluator gained validation-only and test-only selection (the default remains the historical pooled set), per-transit horizontal MAE, NLL, ellipse area, coverage counts and donor identifiers, and a separate paired-comparison script that refuses to compare models whose targets, donors, windows or point counts differ.
+
+\subsection{First 40k pilot: softmax, stationary RFF and FSKA}
+\label{sec:pilot}
+The three arms trained stably: no denominator was clamped in training or validation, and the smallest training denominators were 0.49 (\arm{stationary\_rff}) and 58 (\arm{fska}; Appendix~\ref{app:diag}). At nominal calibration they reached 3.08, 3.13 and 3.11~m (\cref{tab:arms}). FSKA was within $+0.03$ [$-0.02$, $+0.08$]~m of softmax; the stationary arm was $0.06$~m behind with an interval excluding zero. Under h1 the FSKA difference was $-0.05$ [$-0.13$, $+0.02$]~m. Both spectral arms sat closer to 90\% coverage (0.907--0.909 against 0.924) at a slightly higher NLL ($+0.04$ [$+0.02$, $+0.07$] for FSKA). All three relied on the calibration pass: without fixes their error rose to 15.0--15.7~m, and with a foreign donor to 158--160~m (Appendix~\ref{app:arms}).
+
+The 40k models are far from the final recipe: the archived 320k softmax reaches 1.30~m on the same validation targets, with ellipses about one quarter as large. Their sensitivity to drift also differs ($+1.63$~m from d0 to h1 for the 40k softmax, $+2.29$~m at 320k), so pilot drift comparisons do not predict full-budget ones.
+
+\paragraph{Near-uniform FSKA attention.} In our implementation FSKA's attention was nearly uniform. Over the ten fixes its normalized conditional entropy was at least 0.9998 in every block, the weight on the deployment token stayed at 0.084--0.093 (0.091 is uniform over 11 keys), and the total-variation distance of the fix weights from uniform was at most 0.010 (\cref{tab:sel-short}). The bound of \cref{sec:fska} allows at most a 1.40 weight ratio at $m=32$. The flows did move during training (relative change of the frequencies 0.03--0.39 per block), but the same-coordinate linear correlation between the two frequencies of a pair was 0.13--0.15, the level expected for independent pairs at 32 draws (0.143). That diagnostic assesses only linear correlation of matching coordinates on finite draws; it cannot establish independence of the pairs. The 40k softmax, by contrast, was already selective (conditional entropy 0.88--0.93). Because FSKA matched softmax while attending almost uniformly, the next experiment asked what the weights contribute at all.
+
+\subsection{Matched six-arm comparison}
+\label{sec:arms}
+Three arms were added on the same schedule, data, masks and seed: \arm{uniform}, \arm{paired\_offset} and \arm{fska\_scaled}. Because every new block copies the softmax initialization and leaves the global random state unchanged, all six arms share the data order, dropout draws and every common tensor at initialization (tested). The pilot checkpoints were reused. \Cref{fig:arms} and \cref{tab:arms} give the results.
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=\textwidth]{figures/fig_arms.pdf}
+\caption{Paired differences in $\maeh$ from the budget-matched softmax for the five other 40k arms on tone B2 (one training seed, 40\,000 updates each; 400 validation deployments, six target transits each, three donor draws). Ten calibration fixes. (a) nominal calibration; (b) calibration pass recorded with the water depth changed by $\pm1$~m. Points are means over deployments; bars are 95\% deployment-bootstrap intervals (2\,000 resamples), which do not include training-seed variability. Negative values favour the arm. Absolute errors and the archived 320k reference are in \cref{tab:arms}.}
+\label{fig:arms}
+\end{figure}
+
+\begin{table}[tbp]\centering\small
+\caption{The six 40k arms (seed 0) and the archived 320k softmax (seed 0, not budget-matched) on the 400 tone B2 validation deployments, ten fixes. $\maeh$ in metres; ``empty'' has no fixes. Paired differences with 95\% deployment-bootstrap intervals.}
+\label{tab:arms}
+\inputtable{tab_arms_main}
+\end{table}
+
+\paragraph{What each control isolates and what it showed.}
+\begin{itemize}
+\item \textbf{Uniform averaging} removes every query- and target-dependent weight. It was $0.06$ [$0.00$, $0.11$]~m behind softmax at nominal ($3.13$ against $3.08$~m) and not resolved from softmax at h1 ($+0.03$ [$-0.05$, $+0.11$]); its drift penalty was the same ($\Delta$(h1$-$d0) $-0.01$ [$-0.09$, $+0.06$]). It drew nearly the same benefit from the fixes (empty minus nominal 12.2~m against 12.6~m) and was close to nominal coverage (0.905) with wider ellipses (467 against 400~m$^2$; Appendix~\ref{app:arms}).
+\item \textbf{Paired versus single frequencies.} \arm{paired\_offset} against \arm{stationary\_rff} changes only the frequency pairing, at the same positivity rule: $-0.05$ [$-0.09$, $0.00$]~m at nominal and $0.00$ [$-0.08$, $+0.08$]~m at h1. \arm{paired\_offset} against \arm{fska} changes only the positivity transform: $-0.02$ [$-0.06$, $+0.03$]~m at nominal and $+0.06$ [$-0.01$, $+0.14$]~m at h1 (\cref{tab:pairing}). Neither comparison resolved a difference in horizontal MAE. At nominal calibration, the paired-offset arm had lower NLL than the stationary arm ($-0.04$ [$-0.07$, $-0.02$]) and than FSKA ($-0.05$ [$-0.07$, $-0.02$]) in this single-seed comparison. Every spectral arm learns its frequency distribution with the same flow, so these comparisons do not test the paper's learned-versus-fixed spectrum result.
+\item \textbf{Scaled FSKA} removes most of the compression. It was level with softmax at nominal ($-0.00$ [$-0.06$, $+0.06$]~m) with a marginally lower NLL ($-0.02$ [$-0.05$, $0.00$]), but it was the least robust arm under drift: against the original FSKA it was $+0.11$ [$+0.04$, $+0.19$]~m at h1, its drift penalty was larger by $0.13$ [$0.07$, $0.20$]~m, and its ellipses were the widest (490~m$^2$).
+\item \textbf{FSKA against uniform} is the observed difference between two separately trained arms whose attention weights are nearly identical (\cref{sec:interventions}): $-0.03$~m at nominal and $-0.09$ [$-0.16$, $-0.02$]~m at h1. With one seed per architecture this cannot estimate training-seed variability, but it shows that differences of this size occurred between arms without a corresponding difference in the weights, so they cannot be attributed to the attention mechanism without further seeds.
+\end{itemize}
+
+\begin{table}[tbp]\centering\small
+\caption{Pairing and positivity controls (40k arms, seed 0, 400 validation deployments, ten fixes): paired differences with 95\% deployment-bootstrap intervals. All three arms learn their frequency distributions with the same flow; none of these comparisons corresponds to the paper's learned-versus-fixed spectrum experiment.}
+\label{tab:pairing}
+\resizebox{\textwidth}{!}{\inputtable{tab_pairing}}
+\end{table}
+
+\paragraph{Timing and memory.} The 40k runs trained three at a time on one RTX 5080 (16 GB), and the three new arms also shared the GPU with evaluation jobs for about 40 minutes, so their wall times (68--83 min) and per-epoch times are not timings. In one-epoch smoke runs during which none of our other jobs was running, an epoch of 400 updates plus validation took \SmokeSoftmax~s for softmax and \SmokeFska~s for FSKA; these are single first-epoch measurements, not a controlled benchmark. Peak training memory was 1.73--1.76~GiB for softmax and uniform and 1.85--1.90~GiB for the spectral arms (Appendix~\ref{app:budget}).
+
+\subsection{Attention interventions on trained checkpoints}
+\label{sec:interventions}
+To ask what the trained weights contribute, we rewrote them at evaluation time in frozen checkpoints, for every query, head and block, leaving the learned values, output projections, residuals and masks unchanged:
+\begin{itemize}
+\item \arm{fix\_uniform} keeps each query's weight $a$ on the deployment token and spreads the remaining $1-a$ uniformly over the valid fixes;
+\item \arm{all\_uniform} gives every valid key, the deployment token included, weight $1/(n+1)$.
+\end{itemize}
+The effect of both rewrites is easiest to see per head. Let $v_\dep=W_V c_0$ be the value of the deployment token, $v_i=W_V c_i$ the values of the $n$ valid fixes, and $a_t\in[0,1]$ the head's weight on the deployment token for target point $t$. Before the output projection $W_O$, a softmax head outputs $o_t=a_t v_\dep+(1-a_t)\sum_i p_{t,i}v_i$, where $p_t$ are its conditional weights over the fixes. With uniform fix weights this becomes
+\begin{equation}
+o_t \;=\; a_t\,v_\dep \;+\; (1-a_t)\,\frac{1}{n}\sum_{i=1}^{n} v_i .
+\label{eq:mech}
+\end{equation}
+\arm{fix\_uniform} turns every head into \cref{eq:mech} while keeping its trained $a_t$; \arm{all\_uniform} additionally sets $a_t=1/(n+1)$. Everything in \cref{eq:mech} except $a_t$ is shared by all targets of a pass: $v_\dep$ is the same for every deployment, and the mean fix value is the pass summary. The difference between the two rewrites is therefore the effect of $a_t$ alone, and \cref{sec:token} varies $a_t$ further.
+
+With no valid fix both rewrites leave the weights unchanged; with one valid fix \arm{fix\_uniform} leaves them unchanged. These are interventions on trained models: they measure what the trained downstream layers need, not what a model trained without selection would achieve (the \arm{uniform} arm addresses that).
+
+\paragraph{All four blocks.} On the archived 320k softmax (seed~0), \arm{fix\_uniform} raised $\maeh$ from 1.30 to 1.34~m, $+0.04$ [$+0.04$, $+0.05$]~m, and lowered it under h1 by $0.05$ [$0.03$, $0.07$]~m. \arm{all\_uniform} raised it by $4.54$ [$4.14$, $5.01$]~m and collapsed 90\% coverage to 0.234. On the 40k softmax the corresponding changes were $+0.71$ [$+0.60$, $+0.82$] and $+3.54$ [$+3.30$, $+3.78$]~m. On FSKA both changed $\maeh$ by at most $0.01$~m (Appendix~\ref{app:interv}). The trained 320k softmax therefore does not rely on choosing individual fixes; it relies heavily on how much weight goes to the deployment token.
+
+\paragraph{One block at a time.} \Cref{tab:blocks} (right columns) localizes the 320k effect. Making the fix weights uniform in any single block changed $\maeh$ by at most $+0.03$~m. Equalizing all keys in block~1 alone cost $+2.83$~m, more than in any other block, although block~1's weights are identical for every target of a pass (verified: their spread across target points is exactly zero). For the 40k softmax the largest single-block \arm{fix\_uniform} cost was in block~2 ($+0.37$~m).
+
+\paragraph{Where the selection is.} \Cref{tab:sel-short} summarizes the weights. Let $a$ be the weight on the deployment token and $p_i=A_i/(1-a)$ the conditional weights over the fixes. In both softmax checkpoints, the conditional fix weights departed from uniform (entropy 0.71--0.94 in blocks 2, 5, 6), but this departure was mostly shared by all target points of a transit: the target-specific share of the squared deviation was at most 0.19, and 78--91\% of target points shared the transit's most-weighted fix. Block~5 put about 0.62--0.65 of its weight on the deployment token. \arm{fska\_scaled} moved its fix weights four to seven times further from uniform than \arm{fska} and its predictions now depended on its weights (\arm{all\_uniform} cost $+0.21$ [$+0.19$, $+0.24$]~m against $+0.01$ for FSKA), but almost all of that came from the token share: \arm{fix\_uniform} cost $+0.03$~m, and the target-specific share was at most 0.003.
+
+\begin{table}[tbp]\centering\small
+\caption{Fix selectivity at blocks 1/2/5/6 (validation, eval draw 0, nominal donors, ten fixes). $\bar a$: mean weight on the deployment token (uniform: 0.091). $H_\mathrm{fix}$: normalized entropy of the conditional fix weights (1 = uniform). TV$_\mathrm{shared}$: total-variation distance from uniform of the transit-mean conditional weights. Target share: fraction of the squared deviation from uniform that varies across the target points of a transit (0 = no target dependence). Full table: Appendix~\ref{app:diag}.}
+\label{tab:sel-short}
+\resizebox{\textwidth}{!}{\inputtable{tab_sel_short}}
+\end{table}
+
+\subsection{Three-checkpoint follow-up: how much must the token weight vary?}
+\label{sec:token}
+The interventions showed that the fixes can be averaged if the token weight is kept. The final experiment asked how much that weight must vary, using all three archived 320k softmax checkpoints (seeds 0, 1, 2), the same validation protocol and ten fixes. With uniform fix weights, each variant differs only in where the token weight $a$ of each head and block comes from (\cref{tab:conditions}).
+
+\begin{table}[tbp]\centering\small
+\caption{Token-weight variants. ``Pass'' is one calibration pass: one donor window and one target transit. Variants 2--4 average the fixes uniformly.}
+\label{tab:conditions}
+\begin{tabularx}{\textwidth}{@{}L{3.7cm}YL{2.3cm}@{}}\toprule
+Variant & Token weight $a$ and the information it uses & Deployable?\\\midrule
+1 original softmax & Trained weights for every key. & yes\\
+2 own token weight & Each target's own trained $a_t$ (\arm{fix\_uniform}); uses the target's query. & yes\\
+3 per pass, donor track$^\dagger$ & Mean trained $a$ over reference queries made from the donor transit's 40 unlabelled records after the fixes; one value per pass. Uses \emph{additional unlabelled records} of the calibration pass. & yes, with extra records\\
+3$'$ per pass, 10 records & Same with the ten calibration records themselves as reference queries; each such query also finds its own record among the keys. & yes\\
+3d target-mean diagnostic & Mean trained $a$ over the 50 evaluated target points of the pass. Reads the transit being localized. & \textbf{no} (diagnostic)\\
+4 constant per head & Mean trained $a$ of each head and block on 400 training deployments (2\,400 passes, ten fixes, original weights), separately for each checkpoint. & yes\\
+5 all keys equal & $a=1/(n+1)$ (\arm{all\_uniform}). & yes\\\bottomrule
+\end{tabularx}
+\end{table}
+
+Reference queries pass through the same intervened network as targets and their predictions are discarded; under variants 3 and 3$'$ a target's prediction is independent of the other targets, which is what makes them deployable, whereas under 3d it is not (both properties are tested). In block~1 the query is identical for every point, so variants 2, 3 and 3d coincide there exactly (confirmed: differences below $10^{-6}$~m).
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=\textwidth]{figures/fig_token.pdf}
+\caption{Token-weight interventions on the three archived 320k softmax checkpoints (tone B2, seeds 0--2, validation, ten fixes, 400 deployments $\times$ 6 targets $\times$ 3 donor draws). Each row averages the fixes uniformly and takes the deployment-token weight from a different source (\cref{tab:conditions}); the last row also equalizes the token. Points are paired mean differences in $\maeh$ from the original softmax, averaged over the three checkpoints per target, with 95\% deployment-bootstrap intervals; ticks below each point are the three single-checkpoint estimates. The shaded row (hollow marker) is the target-mean diagnostic, which reads the evaluated transit and is not deployable. $^\dagger$Uses the donor transit's 40 unlabelled records after the fixes. The all-equal row is off scale.}
+\label{fig:token}
+\end{figure}
+
+\begin{table}[tbp]\centering\footnotesize\setlength{\tabcolsep}{4.5pt}
+\caption{Token-weight variants on the three archived 320k softmax checkpoints (numbered as in \cref{tab:conditions}; rec.\ = records). Absolute values and coverage are means over the checkpoints per target; differences are paired with 95\% deployment-bootstrap intervals; single-checkpoint values are in \cref{tab:token-uncert}. $^\dagger$Uses the donor's 40 unlabelled records after the fixes. $^\ast$Target-mean diagnostic: reads the evaluated transit; not deployable.}
+\label{tab:token}
+\inputtable{tab_token_main}
+\end{table}
+
+\paragraph{Results.} \Cref{fig:token}, \cref{tab:token} and \cref{tab:token-steps} give the effects. With each target's own token weight, uniform fix averaging cost $+0.06$ [$+0.05$, $+0.07$]~m (single checkpoints $+0.04$, $+0.07$, $+0.06$) and improved h1 by $0.05$~m. Note that this three-checkpoint mean (1.29 $\to$ 1.35~m) and the seed-0 result of \cref{sec:interventions} (1.30 $\to$ 1.34~m) are different summaries of consistent data.
+
+The step from variant 2 to the deployable variant 3 separates into two parts:
+\begin{itemize}
+\item \textbf{removing within-transit variation with the target-mean diagnostic} (2 $\to$ 3d, one value per pass, the mean trained weight over the evaluated targets): $+0.23$ [$+0.20$, $+0.27$]~m nominal, $+0.06$ [$+0.02$, $+0.10$]~m at h1; single checkpoints $+0.17$, $+0.29$, $+0.24$;
+\item \textbf{transferring a gate estimate from the donor track} (3d $\to$ 3, the mean over the donor transit's 40 later records): a further $+0.50$ [$+0.41$, $+0.61$]~m nominal, $+0.35$ [$+0.26$, $+0.45$]~m at h1; single checkpoints $+0.56$, $+0.47$, $+0.48$.
+\end{itemize}
+These are costs of two specified averaging rules in frozen checkpoints. The target-mean rule has privileged access to the target transit, but neither rule was optimized for localization error, and a separately trained gate could do better or worse than either. Using the ten calibration records as references (3$'$) was worse still, $+1.25$ [$+1.00$, $+1.52$]~m relative to variant 2. A diagnostic recorded in the experiment notes (run on the original seed-0 model; its output was not saved with the artifacts and is not regenerated here) found that calibration records used as queries gave per-pass token weights $0.02$--$0.03$ lower than the targets' in blocks 2 and 5, consistent with each record attending to its own fix; the later records showed no such offset, but both reference sets scattered around the targets' pass mean by about 0.06--0.12 in mean absolute terms, as expected if a point's token weight depends on its position. A training-derived constant (variant 4) cost a further $+0.60$ [$+0.52$, $+0.70$]~m nominal beyond variant 3 (single checkpoints $+0.22$, $+0.64$, $+0.95$), with no resolved change at h1, and left the ellipses badly calibrated (coverage 0.638). Its total cost relative to softmax was $+1.40$ [$+1.24$, $+1.58$]~m, against $+5.07$ [$+4.65$, $+5.51$]~m for equal weights. The learned typical weight is thus much better than the arbitrary $1/(n+1)$, but far from sufficient.
+
+\begin{table}[tbp]\centering\small
+\caption{Direct comparisons between token-weight variants (B $-$ A, paired; three checkpoints averaged per target; 95\% deployment-bootstrap intervals; single-checkpoint nominal estimates on the right). Per-seed intervals are in \cref{tab:token-seeds}.}
+\label{tab:token-steps}
+\resizebox{\textwidth}{!}{\inputtable{tab_token_compare}}
+\end{table}
+
+\paragraph{Blocks.} \Cref{tab:blocks} repeats the steps one block at a time. Block~2 carries almost all of the cost of replacing the trained token weights: intervening on block~2 alone, the target-mean diagnostic cost $+0.19$~m, the donor-track estimate $+0.62$~m, and a constant $+0.77$~m beyond the target-mean diagnostic. Block~6 needs a per-pass value ($+0.25$~m for a constant) but no per-target variation. Blocks 1 and 5 tolerate constants (at most $+0.06$~m), block~5 despite putting about 0.6 of its weight on the token. Per-head token weights are often near 0 or 1 (Appendix~\ref{app:token}), so many heads attend almost only to the token or only to the fixes; across passes the weight of block~2 varies with s.d.\ 0.12--0.14 and across targets within a pass with s.d.\ 0.06--0.08.
+
+\begin{table}[tbp]\centering\small
+\caption{Blockwise effects on $\maeh$ at nominal calibration [m]. Left: three 320k checkpoints (means per target, 95\% deployment-bootstrap intervals), one block intervened at a time; columns are the steps between the variants of \cref{tab:conditions}. Right: the seed-0 checkpoint of \cref{sec:interventions} (single checkpoint; 1$\to$5 equalizes all keys). h1 values: \cref{tab:blocks-h1}.}
+\label{tab:blocks}
+\resizebox{\textwidth}{!}{\inputtable{tab_blocks_main}}
+\end{table}
+
+\section{What the gate equation says about the trained PFN}
+\label{sec:mechanism}
+\Cref{eq:mech} describes every intervention of \cref{sec:interventions,sec:token} exactly: they differ only in where $a_t$ comes from (\cref{tab:conditions}). \arm{fix\_uniform} keeps the trained per-target $a_t$; the per-pass rules replace it by one value per pass, estimated from reference records or, in the target-mean diagnostic, from the evaluated targets; the constant rule uses a per-head, per-block value; and \arm{all\_uniform} uses $1/(n+1)$. The \arm{uniform} arm, trained from scratch, has $a_t=1/(n+1)$ in every head.
+
+For the trained softmax the equation is an approximation, valid only to the extent the measurements support: at ten fixes on tone B2, replacing the conditional fix weights $p_t$ by uniform weights changed the three-checkpoint mean error by $0.06$~m. The change in aggregate error is not a bound on how far any individual prediction moved. Within this scope, the trained PFN uses the calibration pass largely as an averaged set of fix values whose influence on each target is set by a gate $a_t$. In the frozen checkpoints, the gate's variation from pass to pass matters in blocks 2 and 6, and its variation from target to target within a pass matters in block~2; blocks 1 and 5 tolerate a constant gate (\cref{tab:blocks}). These statements describe what the trained downstream layers need when the gate is replaced by fixed rules. They do not establish how well a gate trained for this purpose would do; such a gate could do better or worse than any rule tested here.
+
+\section{Comparison with the original paper}
+\label{sec:comparison}
+\Cref{tab:claims} maps the paper's claims to our evidence and classifies each as agreement, a task-specific difference, or untested by our design.
+
+\begin{table}[tbp]\centering\small
+\caption{The paper's findings and what our study can say about each.}
+\label{tab:claims}
+\begin{tabularx}{\textwidth}{@{}L{2.5cm}YYL{2.5cm}@{}}\toprule
+Aspect & Paper \citep{yang2026fska} & This study (tone B2, validation) & Status\\\midrule
+Predictive performance & Competitive or improved text classification; MNIST ablation gain over the Transformer (Tables 1--3). & Competitive: all six 40k arms within 0.06~m of softmax at nominal; FSKA $+0.03$ [$-0.02$, $+0.08$]~m. No improvement established; one seed, 40k updates. & agreement on competitiveness; gain not reproduced\\
+Similarity compression by ELU\,+\,1 & Correlation with the signed Gram matrix 0.92--0.99, absolute discrepancy $\approx0.8$; compression of contrast (App.~B.1.2). & FSKA weights nearly uniform (conditional fix entropy $\ge0.9998$; weight rewrites change $\maeh$ by $\le0.01$~m). Removing the $1/\sqrt m$ compression (\arm{fska\_scaled}) made the weights matter, mostly through the token share. & agreement in direction; degree specific to our implementation\\
+Learned vs fixed spectrum & Learned bivariate spectrum beats a fixed bivariate Gaussian by 8--27 accuracy points (App.~B.7.1). & No counterpart: every spectral arm learned its frequency distribution; no fixed-spectrum arm was trained. & untested\\
+Paired vs single frequencies & No direct counterpart. & This study only: \arm{paired\_offset} $-$ \arm{stationary\_rff} $-0.05$ [$-0.09$, $0.00$]~m nominal, $0.00$ [$-0.08$, $+0.08$]~m at h1; NLL$_h$ $-0.04$ [$-0.07$, $-0.02$] at nominal; flows moved but showed no same-coordinate linear correlation of pairs beyond the finite-draw level. & no resolved MAE difference; lower nominal NLL for paired offset (our comparison only)\\
+Q/K removal, fixed V, parameter efficiency & 40--47\% fewer projection-related trainable parameters than most baseline attention modules (abstract, \S4.4). & Not tested: learned Q/K/V retained. Our attention blocks grew from 0.594 to 1.231~M parameters; the whole PFN from 2.57 to 3.21~M (+25\%, a different denominator). & untested\\
+Long-sequence scaling & Training memory below 10\,K MB at 4\,096 tokens (\S4.4). & Not testable: at most 41 keys and 50 queries per block. & untested\\
+Positive features for stable normalization & PRF removes negative or small denominators (App.~B.1). & No clamped denominator in any spectral arm; finite training throughout. & agreement\\
+Nonstationary structure & Best MSE on a 1-D regression with position-dependent regimes (App.~B.2). & No drift advantage: FSKA $\Delta$(h1$-$d0) $-0.06$ [$-0.13$, $+0.01$]~m vs softmax; scaled FSKA worse under drift. & different question (see text)\\\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Two kinds of nonstationarity.} The paper's toy regression has a target function whose local frequency and phase change with absolute position on a fixed grid; a kernel whose similarity depends on where two inputs lie can represent such regime changes. Our h1 condition is a different kind of change: the calibration pass was generated in water 1~m deeper or shallower than the target transit, so every key encodes a slightly wrong relation between field and position, while each key still looks like a valid fix. A nonstationary similarity over embeddings does not, by itself, identify that keys are stale; doing so would require the model to detect a mismatch between the pass and the target. The two experiments therefore measure different properties, and neither result predicts the other.
+
+\paragraph{What this study adds beyond a benchmark ranking.} First, controls that make the comparison interpretable: a uniform-averaging arm trained on the same schedule and weight rewrites on frozen checkpoints show that, at this budget, the choice of similarity hardly mattered because the weights over fixes carried little target-specific information. Second, a measured account of how the trained PFN uses a calibration pass: the fix values enter largely as a mean, and the token-versus-pass balance, which varies by pass and, in block~2, by target, is what the weights contribute. Third, measured costs of specific gate rules in frozen checkpoints: removing within-transit variation with the target-mean diagnostic cost 0.23~m, and transferring a gate estimate from the donor track cost a further 0.50~m. These are costs of fixed rules, not limits on what a trained gate could achieve. Fourth, tested infrastructure (spectral and uniform blocks, interventions, paired validation-only evaluation) that can be reused on other benchmarks.
+
+\section{Decision and open questions}
+\label{sec:decision}
+The spectral mechanism was integrated successfully and was competitive in the pilot; no localization or drift advantage over softmax was established. As a research decision we retain softmax calibration attention and close the spectral pilot without a full-budget spectral campaign. Within the tested scope (tone B2, ten fixes, validation deployments, evaluation-time interventions on three 320k softmax checkpoints), averaging the fix values incurred a small nominal cost when the deployment-token weight was preserved; the balance between the token and the pass summary mattered substantially, with target dependence concentrated in block~2.
+
+Open questions:
+\begin{itemize}
+\item a \emph{separately trained} full-budget gated-average model whose gate reads the query and the pass. The interventions do not predict its accuracy: keeping the trained per-target gate gave $+0.06$~m nominal and $-0.05$~m at h1 relative to softmax, but a gate trained for this purpose could do better or worse than the fixed rules tested here;
+\item spectral attention \emph{across receivers}, where tokens are receiver records rather than fixes;
+\item transfer to other benchmarks (B1, B1+B2, chirp B2, B3), other fix counts, both drift directions, larger drifts, and the test split;
+\item training-seed variability of the 40k arm differences.
+\end{itemize}
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\clearpage
+\appendix
+\section{Implementation details}
+\label{app:impl}
+\paragraph{Feature maps.} For projected head vectors $x\in\mathbb R^{24}$ and pairs $(a_j,b_j)$ with phases $u_a=x\cdot a/\sqrt{d_h}$, $u_b=x\cdot b/\sqrt{d_h}$: $f=[\cos u_a+\cos u_b,\ \sin u_a+\sin u_b]/(2\sqrt m)$ (64 coordinates). \arm{fska}: $g=\mathrm{ELU}(f)+1$. \arm{fska\_scaled}: $g=\mathrm{ELU}(\sqrt m f)+1$. \arm{paired\_offset}: $g=[1,\sqrt\rho f]$. \arm{stationary\_rff}: $g=[1,\sqrt\rho h]$ with $h=[\cos u_w,\sin u_w]/\sqrt m$ and $w_j=a_j$ for even $j$, $b_j$ for odd $j$; $\rho=0.9$. Attention: $\mathrm{out}_t=\sum_k g(q_t)^\top g(k_k)\,v_k\big/\sum_k g(q_t)^\top g(k_k)$ over valid keys, computed in factorized form in float32 with autocast disabled.
+
+\paragraph{Flow, prior and penalty.} Each head has a RealNVP flow on $\mathbb R^{48}$ with three affine coupling layers (alternating even/odd masks; separate scale and shift networks with one tanh hidden layer of 32 units; last layers zero-initialized, so the initial flow is the identity; scale $2\tanh(\cdot/2)$). The reference density is a per-head mixture of ten diagonal Gaussians over the full pair (uniform initial weights, centres with s.d.\ 0.1, unit scales, floor 0.01, trainable). The penalty is $R=\overline{\log\mathcal N(z)-\log|\det\partial w/\partial z|-\log p(w)}$ over the draws, heads and blocks, added to the localization NLL with weight $10^{-3}$; in the final epoch it contributed $4\times10^{-5}$--$1.7\times10^{-4}$ to the loss (\cref{tab:speclog}).
+
+\paragraph{Uniform block.} $\mathrm{out}=W_O\,\mathrm{mean}_{k\ \mathrm{valid}}(W_V c_k)$, identical for every target; $W_V$ copies the value rows of the softmax block's input projection; $W_O$ starts at zero.
+
+\paragraph{Interventions.} Implemented in the function \texttt{intervene} of \nolinkurl{src/models/spectral_attn.py} and selected per block with the model method \nolinkurl{set_attn_intervention}; the evaluator accepts model specifications of the form \nolinkurl{label=<checkpoint>::<mode>[@<blocks>]}. For softmax blocks the weights are recomputed from the block's own projections and checked against the library implementation. Reference queries for the per-pass variants are appended to the targets inside the model and their outputs dropped. Constants come from \texttt{scratch/fska\_pfn/token\_constants.py}.
+
+\paragraph{Parameter counts.} Softmax blocks 0.594~M (2.57~M model); spectral blocks 1.231~M including flows 0.605~M and mixtures 0.031~M (3.21~M model); uniform blocks 0.296~M (2.27~M model).
+
+\section{Correctness tests}
+\label{app:tests}
+\begin{table}[H]\centering\small
+\caption{Correctness tests (\texttt{tests/}). Counts are test functions; all 55 pass.}
+\label{tab:tests}
+\begin{tabularx}{\textwidth}{@{}L{4.3cm}Yr@{}}\toprule
+Category & What is checked & Tests\\\midrule
+Feature maps & Tied pairs give the mean cosine; stationary features are shift-invariant under common shifts of projected inputs; unequal pairs and tied ELU features are not; bounds and positivity. & 5\\
+Flow and prior & Forward/inverse round trip; log determinant equals an autograd Jacobian; identity flow and unit prior give zero penalty; gradients reach flow and prior; scale floor; block construction leaves the global RNG untouched. & 6\\
+Aggregation & Dense and factorized outputs and gradients agree before the zero output projection; one valid key returns its value; padded keys are ignored; full block equals the dense reference. & 4\\
+Model integration & Softmax default with unchanged state keys; zero residual at initialization; localization gradient reaches the flow after the first update; penalty enters only the loss; padded fixes, zero/one/mixed fix counts, three receivers; receiver and fix permutations; target independence; fixed evaluation draws vs fresh training draws; checkpoint round trip; tracking statistics; CUDA bf16 smoke. & 15\\
+Data and checkpoints & Archived softmax loads strictly and matches the head code; validation/test split selection; drift donors follow the split; optimization smoke on 8 training deployments (NLL 0.935 $\to$ $-0.872$). & 4\\
+Interventions & Weight rewrites (token weight kept, all keys equal, one weight per pass from reference records or from the targets, per-head constants); recomputed softmax weights match the library; rows without a choice are unchanged; masks; block selection; intervention equals the trained uniform arm with copied weights; the per-pass rule from reference records is independent of other targets while the diagnostic is not; block-1 rules coincide. & 16\\
+Uniform and scaled arms, pilot reload & Matched initialization and RNG state; uniform output is the mean value for every target; scaled feature bounds; pilot checkpoints reproduce their saved results. & 5\\\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Complete six-arm results}
+\label{app:arms}
+\begin{table}[H]\centering\small
+\caption{Paired differences in $\maeh$ [m] between 40k arms (seed 0) with 95\% deployment-bootstrap intervals; 400 validation deployments, ten fixes. $\Delta$(h1$-$d0) is the difference of the arms' drift penalties.}
+\label{tab:arms-diffs}
+\resizebox{\textwidth}{!}{\inputtable{tab_arms_diffs}}
+\end{table}
+\begin{table}[H]\centering\small
+\caption{Uncertainty differences from the 40k softmax with 95\% deployment-bootstrap intervals.}
+\label{tab:arms-uncert}
+\resizebox{\textwidth}{!}{\inputtable{tab_arms_uncert}}
+\end{table}
+\begin{table}[H]\centering\footnotesize
+\caption{All metrics per arm and condition (40k arms seed 0; the 320k row is the archived seed-0 checkpoint). Median and P90 are across deployments of the per-deployment mean $\maeh$. Coverage is of the nominal 90\% ellipse.}
+\label{tab:arms-metrics}
+\inputtable{tab_arms_metrics}
+\end{table}
+\begin{table}[H]\centering\small
+\caption{Pilot-only controls (first 40k pilot and the archived 320k softmax, seed 0). Foreign: donor from another deployment. ``nominal $-$ empty'': paired change from no fixes to ten fixes. ``last $-$ best'': the final checkpoint against the selected one.}
+\label{tab:pilot}
+\inputtable{tab_pilot_controls}
+\end{table}
+
+\section{Interventions on single checkpoints}
+\label{app:interv}
+\begin{table}[H]\centering\small
+\caption{All-block interventions on single checkpoints (seed 0). $\maeh$ in metres; $\Delta$ is paired against the same checkpoint with its trained weights, with 95\% deployment-bootstrap intervals; $\Delta$(h1$-$d0) is the change of the drift penalty.}
+\label{tab:interv}
+\resizebox{\textwidth}{!}{\inputtable{tab_interv}}
+\end{table}
+\begin{table}[H]\centering\small
+\caption{One block at a time on single checkpoints (seed 0): $\Delta\maeh$ nominal / h1 [m] against the trained weights.}
+\label{tab:interv-blocks}
+\inputtable{tab_interv_blocks}
+\end{table}
+
+\section{Attention, flow and training diagnostics}
+\label{app:diag}
+\begin{table}[H]\centering\footnotesize
+\caption{Fix selectivity per block (validation, eval draw 0, nominal donors, ten fixes). $\bar a$: weight on the deployment token; sd$_t(a)$: its s.d.\ across the target points of a transit; $H_\mathrm{fix}$ and peak$_\mathrm{fix}$: normalized entropy and max weight $\times$ $n$ of the conditional fix weights; TV$_\mathrm{shared}$ and TV$_\mathrm{target}$: total-variation distances of the transit-mean weights from uniform and of each target's weights from the transit mean; target share: fraction of the squared deviation from uniform that varies across targets; top agree: share of targets whose top fix is the transit's modal top fix (1 for uniform weights by construction).}
+\label{tab:selectivity}
+\inputtable{tab_selectivity}
+\end{table}
+\begin{table}[H]\centering\small
+\caption{Learned frequency flows of the 40k pilot arms on the stored evaluation draw: relative change from the base noise, rms frequency, mean same-coordinate correlation between the two frequencies of a pair across the 32 pairs (independent pairs give about 0.143), and mean log determinant.}
+\label{tab:flow}
+\inputtable{tab_flow}
+\end{table}
+\begin{table}[H]\centering\small
+\caption{Spectral training diagnostics of the 40k arms: final-epoch penalty, smallest raw attention denominator over all training epochs, largest fraction of denominators at the clamp, rms frequency, and validation attention entropy and peak (all keys).}
+\label{tab:speclog}
+\resizebox{\textwidth}{!}{\inputtable{tab_spectral_log}}
+\end{table}
+
+\section{Token-weight follow-up: complete results}
+\label{app:token}
+\begin{table}[H]\centering\small
+\caption{Uncertainty and per-seed accuracy of the token-weight variants (three 320k checkpoints; labels as in \cref{tab:token}).}
+\label{tab:token-uncert}
+\resizebox{\textwidth}{!}{\inputtable{tab_token_uncert}}
+\end{table}
+\begin{table}[H]\centering\small
+\caption{Per-checkpoint paired differences for the main steps between the variants of \cref{tab:conditions} (2 $\to$ 3d: target-mean diagnostic; 3d $\to$ 3: transfer the gate estimate from the donor track; 2 $\to$ 3: both; 3 $\to$ 4: constant instead of the donor-track estimate), with 95\% deployment-bootstrap intervals computed on that checkpoint alone.}
+\label{tab:token-seeds}
+\inputtable{tab_token_seeds}
+\end{table}
+\begin{table}[H]\centering\small
+\caption{Blockwise effects at h1 [m] (three 320k checkpoints; columns as in \cref{tab:blocks}).}
+\label{tab:blocks-h1}
+\resizebox{\textwidth}{!}{\inputtable{tab_blocks_h1}}
+\end{table}
+\begin{table}[H]\centering\footnotesize
+\caption{Deployment-token weight of the original 320k checkpoints at ten fixes: mean on 400 training and 400 validation deployments, s.d.\ of the per-pass mean across validation passes, mean s.d.\ across the target points of a pass (averaged over heads), and the per-head constants used by variant 4.}
+\label{tab:token-stats}
+\resizebox{\textwidth}{!}{\inputtable{tab_token_stats}}
+\end{table}
+
+\section{Budgets and timing}
+\label{app:budget}
+\begin{table}[H]\centering\small
+\caption{Training budget of the 40k arms (seed 0). Parameters in millions (attention blocks separately). Seconds per epoch and wall time include validation and were measured with several jobs sharing one RTX 5080; they are not timings. Single-job one-epoch smoke runs took \SmokeSoftmax~s (softmax) and \SmokeFska~s (FSKA).}
+\label{tab:budget}
+\resizebox{\textwidth}{!}{\inputtable{tab_budget}}
+\end{table}
+
+\section{Reproduction}
+\label{app:repro}
+The numerical figures and tables are generated by \nolinkurl{notes/fska_pfn/report/make_report_artifacts.py} from saved artifacts under \nolinkurl{output/fska_pfn/}; \texttt{README.md} in the report folder maps each figure and table to its source files and gives the commands to regenerate the artifacts and rebuild this PDF. The experiment records are \nolinkurl{notes/fska_pfn/pilot_b2_results.md}, \nolinkurl{selection_b2_results.md} and \nolinkurl{token_weight_b2_results.md}.
+
+\end{document}

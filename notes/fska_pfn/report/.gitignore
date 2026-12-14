@@ -1,0 +1,7 @@
+# LaTeX build products (main.pdf and figures/*.pdf are ignored by the repository-wide *.pdf rule)
+*.aux
+*.toc
+*.out
+*.blg
+*.bbl
+*.log

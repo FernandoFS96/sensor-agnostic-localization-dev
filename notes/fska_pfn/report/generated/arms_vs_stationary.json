@@ -1,0 +1,22 @@
+{
+ "conditions": {
+  "nominal": "/home/fer/tesis/sensor-agnostic-underwater-localization/output/fska_pfn/b2_v2_selection/val/arms_nominal",
+  "d0": "/home/fer/tesis/sensor-agnostic-underwater-localization/output/fska_pfn/b2_v2_selection/val/arms_d0",
+  "h1": "/home/fer/tesis/sensor-agnostic-underwater-localization/output/fska_pfn/b2_v2_selection/val/arms_h1",
+  "n0": "/home/fer/tesis/sensor-agnostic-underwater-localization/output/fska_pfn/b2_v2_selection/val/arms_n0"
+ },
+ "models": [
+  "stationary_rff",
+  "paired_offset",
+  "fska",
+  "fska_scaled"
+ ],
+ "ref": "stationary_rff",
+ "contrast": [
+  "nominal:d0",
+  "d0:h1"
+ ],
+ "boot": 2000,
+ "seed": 0,
+ "deployments": 400
+}
